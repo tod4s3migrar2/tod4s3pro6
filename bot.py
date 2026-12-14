@@ -5132,6 +5132,12 @@ def _todus_file_type(filename: str):
     return FileType.FILE
 
 
+def _todus_http_status(exc: Exception) -> int | None:
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
 def deliver_part_via_todus(part_path: Path, part_name: str, part_size: int,
                            target_number: str, user_id: int | None = None,
                            task_id: str | None = None) -> str:
@@ -5144,11 +5150,16 @@ def deliver_part_via_todus(part_path: Path, part_name: str, part_size: int,
     client = get_todus_client()
     file_type = _todus_file_type(part_name)
     last_error = None
+    failed_stage = "reserva_url"
     for attempt in range(2):
+        stage = "reserva_url"
         try:
             upload_url, download_url = client.reserve_upload_url(
                 part_size, file_type, file_name=part_name,
             )
+            if not upload_url or not download_url:
+                raise RuntimeError("ToDus no devolvió las URL de subida y descarga")
+            stage = "put_archivo"
             with part_path.open("rb") as handle:
                 response = client.session.put(
                     upload_url,
@@ -5169,9 +5180,41 @@ def deliver_part_via_todus(part_path: Path, part_name: str, part_size: int,
             return download_url
         except Exception as exc:
             last_error = exc
+            failed_stage = stage
+            status = _todus_http_status(exc)
+            log.warning(
+                "Falló entrega ToDus etapa=%s intento=%d/2 error=%s http_status=%s",
+                stage, attempt + 1, type(exc).__name__, status or "no_disponible",
+            )
+            # HTTP 507 significa que el servidor de almacenamiento no tiene
+            # capacidad disponible; reautenticar y repetir la misma subida no ayuda.
+            permanent_http_statuses = {400, 404, 413, 422, 507}
+            if attempt == 0 and status in permanent_http_statuses:
+                break
             if attempt == 0:
-                client = get_todus_client(force_relogin=True)
-    raise RuntimeError(f"No se pudo enviar el archivo por ToDus: {type(last_error).__name__}") from last_error
+                try:
+                    client = get_todus_client(force_relogin=True)
+                except Exception as relogin_error:
+                    last_error = relogin_error
+                    failed_stage = "reautenticacion"
+                    relogin_status = _todus_http_status(relogin_error)
+                    log.warning(
+                        "Falló reautenticación ToDus error=%s http_status=%s",
+                        type(relogin_error).__name__,
+                        relogin_status or "no_disponible",
+                    )
+                    break
+    status = _todus_http_status(last_error) if last_error else None
+    status_text = f" HTTP {status}" if status else ""
+    status_detail = (
+        " (almacenamiento insuficiente reportado por el servidor de ToDus; "
+        "no es un error de autenticación)"
+        if failed_stage == "put_archivo" and status == 507 else ""
+    )
+    raise RuntimeError(
+        f"No se pudo enviar el archivo por ToDus durante {failed_stage}: "
+        f"{type(last_error).__name__ if last_error else 'Error'}{status_text}{status_detail}"
+    ) from None
 
 
 if DELIVERY_MODE == "todus" and not (TODUS_BOT_PHONE and TODUS_BOT_PASSWORD):
