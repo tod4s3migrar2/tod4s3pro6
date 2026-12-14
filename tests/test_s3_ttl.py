@@ -20,6 +20,14 @@ def test_selected_s3_tasks_get_a_fixed_12_hour_storage_duration():
     assert expiry == completed_at + timedelta(hours=12)
 
 
+def test_native_todus_tasks_get_12_hours_independent_of_the_user_plan():
+    job = TransferTask(1, 1, "url", None, None, delivery_mode="todus")
+
+    with patch.object(bot, "LINK_EXPIRY_HOURS", 0), \
+         patch.object(bot, "get_plan_info", return_value={"storage_hours": 3}):
+        assert bot.storage_duration_hours_for_task(job) == 12
+
+
 def test_cloud_expiration_deletes_s3_objects_after_the_saved_expiry():
     url = "https://s3.todus.cu/stream/users/df/1/telegram_file.bin"
     entry = {

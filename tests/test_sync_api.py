@@ -78,6 +78,34 @@ def test_deliveries_only_return_tod4s3_bot_source(tmp_path, monkeypatch):
     assert rows[0]["source"] == "tod4s3_bot"
 
 
+def test_native_delivery_expiry_is_fixed_at_12_hours_and_legacy_rows_are_exposed(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync_api, "STATE_FILE", tmp_path / "sync_app.json")
+    monkeypatch.setattr(sync_api, "user_id_for_token", lambda _token: 42)
+    now = 2_000_000_000
+    monkeypatch.setattr(sync_api.time, "time", lambda: now)
+
+    sync_api.record_delivery(
+        42, "native-task", "native.bin", 10, ["https://media.todus.cu/native"],
+        storage_backend="todus_native", remote_delete_supported=True,
+    )
+    sync_api.record_delivery(
+        42, "s3-task", "s3.bin", 10, ["https://s3.todus.cu/stream/object"],
+        storage_backend="s3",
+    )
+    state = sync_api._read()
+    state["deliveries"]["42"].append({
+        "task_id": "legacy-native", "source": "tod4s3_bot",
+        "storage_backend": "todus_native", "created_at": now - 5,
+        "parts": ["https://media.todus.cu/legacy"],
+    })
+    sync_api._write(state)
+
+    rows = {row["task_id"]: row for row in sync_api.deliveries_for_token("token")}
+    assert rows["native-task"]["expires_at"] == now + sync_api.TODUS_NATIVE_DELIVERY_TTL_SECONDS
+    assert rows["legacy-native"]["expires_at"] == now - 5 + sync_api.TODUS_NATIVE_DELIVERY_TTL_SECONDS
+    assert "expires_at" not in rows["s3-task"]
+
+
 def test_clear_deliveries_for_user_removes_only_bot_rows(tmp_path, monkeypatch):
     monkeypatch.setattr(sync_api, "STATE_FILE", tmp_path / "sync_app.json")
     sync_api.record_delivery(42, "task-1", "archivo.bin", 4, ["https://s3.todus.cu/stream/parte1"])
@@ -202,6 +230,7 @@ def test_http_delivery_listing_marks_native_todus_as_not_s3_deletable(tmp_path, 
         with urlopen(request, timeout=3) as response:
             payload = json.loads(response.read())
         assert payload["deliveries"][0]["cloud_deletable"] is False
+        assert payload["deliveries"][0]["expires_at"] > payload["deliveries"][0]["created_at"]
     finally:
         server.shutdown()
         worker.join(timeout=3)

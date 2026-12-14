@@ -425,6 +425,15 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertNotIn("/api/app/cloud/clear", delete)
         self.assertIn("confirmDeleteCloudDelivery(taskId, copyName, todusDeletable)", source)
 
+    def test_android_native_delivery_displays_backend_expiration(self):
+        source = (Path(__file__).resolve().parents[1]
+                  / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
+        render = source.split("private void renderDeliveries", 1)[1].split("private JSONArray deliveryParts", 1)[0]
+        self.assertIn('row.optLong("expires_at", 0L)', render)
+        self.assertIn('row.optString("storage_backend", "todus_native")', render)
+        self.assertIn("Se elimina automáticamente:", render)
+        self.assertIn("eliminación automática de ToDus pendiente", render)
+
     def test_android_visual_refresh_keeps_premium_controls_and_compacts_login_header(self):
         source = (Path(__file__).resolve().parents[1]
                   / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()

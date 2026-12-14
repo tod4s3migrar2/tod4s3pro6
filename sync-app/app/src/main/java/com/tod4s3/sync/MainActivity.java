@@ -8618,6 +8618,25 @@ public final class MainActivity extends ComponentActivity {
                     fileMeta.setTextSize(12);
                     fileMeta.setSingleLine(true);
                     fileInfo.addView(fileMeta, margin(0, 2, 0, 0));
+                    long expiresAt = row.optLong("expires_at", 0L);
+                    if (expiresAt > 0L && "todus_native".equals(
+                            row.optString("storage_backend", "todus_native"))) {
+                        long expiryMillis = expiresAt * 1000L;
+                        String expiryText;
+                        if (expiryMillis <= System.currentTimeMillis()) {
+                            expiryText = "Vencida; eliminación automática de ToDus pendiente.";
+                        } else {
+                            String localDeadline = java.text.DateFormat.getDateTimeInstance(
+                                    java.text.DateFormat.SHORT, java.text.DateFormat.SHORT,
+                                    new java.util.Locale("es", "CU")
+                            ).format(new java.util.Date(expiryMillis));
+                            expiryText = "Se elimina automáticamente: " + localDeadline + " (hora local)";
+                        }
+                        TextView expiryNote = bodyText(expiryText);
+                        expiryNote.setTextSize(11);
+                        expiryNote.setTextColor(Color.rgb(180, 190, 205));
+                        fileInfo.addView(expiryNote, margin(0, 2, 0, 0));
+                    }
                     LinearLayout.LayoutParams fileInfoLayout = new LinearLayout.LayoutParams(0, -2, 1f);
                     fileInfoLayout.setMargins(dp(10), 0, 0, 0);
                     fileHeader.addView(fileInfo, fileInfoLayout);

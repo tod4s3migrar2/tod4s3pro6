@@ -2191,6 +2191,10 @@ def expire_cloud_files() -> int:
             for entry in entries:
                 if not isinstance(entry, dict) or not entry.get("expires_at") or not entry.get("urls"):
                     continue
+                if entry.get("storage_backend") == "todus_native":
+                    # El monitor S3 no controla adjuntos enviados como mensajes; la
+                    # limpieza nativa elimina este historial tras confirmar ToDus.
+                    continue
                 try:
                     if datetime.fromisoformat(entry["expires_at"]) > now:
                         continue
@@ -2272,21 +2276,22 @@ async def cloud_expiration_monitor(application: Application) -> None:
 
 
 async def todus_message_cleanup_monitor(application: Application) -> None:
-    """Limpia cada hora solo mensajes ToDus enviados y registrados por el bot."""
+    """Revisa cada minuto el TTL de mensajes nativos registrados por el bot."""
     while True:
         try:
-            await asyncio.sleep(60 * 60)
             if not (TODUS_BOT_PHONE and TODUS_BOT_PASSWORD):
+                await asyncio.sleep(60)
                 continue
             total, deleted, failed = await asyncio.to_thread(cleanup_todus_sent_messages)
-            if total:
-                log.info("Limpieza automática ToDus: registrados=%d eliminados=%d fallos=%d", total, deleted, failed)
-                if deleted:
-                    schedule_data_backup(application, "limpieza automática de mensajes ToDus")
+            if total or deleted or failed:
+                log.info("TTL automático ToDus: vencidos=%d eliminados=%d pendientes=%d", total, deleted, failed)
+                if deleted or (total and failed == 0):
+                    schedule_data_backup(application, "expiración automática de entregas ToDus")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             log.warning("Monitor de limpieza ToDus: %s", type(exc).__name__)
+        await asyncio.sleep(60)
 
 
 def clear_all_task_history() -> int:
@@ -4153,9 +4158,11 @@ def storage_expiry(
 
 
 def storage_duration_hours_for_task(job: TransferTask) -> int:
-    """Duración que se registra para la nube S3 elegida o para el plan vigente."""
+    """Duración fija para ToDus nativo; conserva las políticas S3 y de planes."""
     if job.delivery_mode == "s3":
         return S3_UPLOAD_TTL_HOURS
+    if job.delivery_mode == "todus":
+        return sync_api.TODUS_NATIVE_DELIVERY_TTL_SECONDS // 3600
     return int(get_plan_info(get_user_plan(job.user_id)).get("storage_hours", 12))
 
 
@@ -4686,10 +4693,12 @@ def record_todus_sent_message(target_number: str, message_id: str,
                 for item in entries
             )
             if not exists:
+                sent_at = datetime.now(timezone.utc)
                 record = {
                     "target": target,
                     "message_id": message_id,
-                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                    "sent_at": sent_at.isoformat(),
+                    "expires_at": int(sent_at.timestamp()) + sync_api.TODUS_NATIVE_DELIVERY_TTL_SECONDS,
                 }
                 if user_id is not None and int(user_id) > 0:
                     record["user_id"] = int(user_id)
@@ -4701,48 +4710,196 @@ def record_todus_sent_message(target_number: str, message_id: str,
         log.warning("No se pudo registrar un mensaje ToDus para limpieza.", exc_info=True)
 
 
-def cleanup_todus_sent_messages() -> tuple[int, int, int]:
-    """Borra solo mensajes registrados como enviados por esta cuenta del bot."""
+def _todus_epoch_seconds(value: object) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value) if value > 0 else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed_integer = int(value.strip())
+        return parsed_integer if parsed_integer > 0 else None
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _todus_message_expiry(item: dict) -> int | None:
+    explicit = _todus_epoch_seconds(item.get("expires_at"))
+    if explicit is not None:
+        return explicit
+    sent_at = _todus_epoch_seconds(item.get("sent_at"))
+    return (sent_at + sync_api.TODUS_NATIVE_DELIVERY_TTL_SECONDS
+            if sent_at is not None else None)
+
+
+def _todus_message_record_key(item: dict) -> tuple[str, str, int, str]:
+    try:
+        user_id = int(item.get("user_id", 0) or 0)
+    except (TypeError, ValueError):
+        user_id = 0
+    return (
+        _normalize_todus_number(item.get("target", "")),
+        str(item.get("message_id", "")).strip(),
+        user_id,
+        str(item.get("task_id", "")),
+    )
+
+
+def _mark_todus_messages_deleted(keys: set[tuple[str, str, int, str]], deleted_at: str) -> None:
+    if not keys:
+        return
+    with _todus_sent_messages_lock:
+        data = _load_json(TODUS_SENT_MESSAGES_FILE)
+        entries = data.get("messages", []) if isinstance(data, dict) else []
+        if not isinstance(entries, list):
+            return
+        changed = False
+        for item in entries:
+            if isinstance(item, dict) and _todus_message_record_key(item) in keys:
+                item["deleted_at"] = deleted_at
+                changed = True
+        if changed:
+            _save_json(TODUS_SENT_MESSAGES_FILE, {"messages": entries})
+
+
+def _remove_todus_message_records(keys: set[tuple[str, str, int, str]]) -> None:
+    if not keys:
+        return
+    with _todus_sent_messages_lock:
+        data = _load_json(TODUS_SENT_MESSAGES_FILE)
+        entries = data.get("messages", []) if isinstance(data, dict) else []
+        if not isinstance(entries, list):
+            return
+        remaining = [item for item in entries if not (
+            isinstance(item, dict) and _todus_message_record_key(item) in keys
+        )]
+        if len(remaining) != len(entries):
+            _save_json(TODUS_SENT_MESSAGES_FILE, {"messages": remaining})
+
+
+def cleanup_todus_sent_messages(now: datetime | None = None) -> tuple[int, int, int]:
+    """Delete only expired native-ToDus messages; keep incomplete groups for retry."""
+    current_time = now or datetime.now(timezone.utc)
+    now_epoch = int(current_time.timestamp())
+    marked_at = current_time.astimezone(timezone.utc).isoformat()
     with _todus_cleanup_lock:
         with _todus_sent_messages_lock:
             data = _load_json(TODUS_SENT_MESSAGES_FILE)
             entries = data.get("messages", []) if isinstance(data, dict) else []
         if not isinstance(entries, list) or not entries:
             return 0, 0, 0
-        client = get_todus_client()
-        deleted_ids = set()
-        deleted = 0
-        failed = 0
+
+        groups: dict[tuple[int, str], list[dict]] = {}
+        singles: list[dict] = []
         for item in entries:
             if not isinstance(item, dict):
                 continue
-            target = str(item.get("target", "")).strip()
-            message_id = str(item.get("message_id", "")).strip()
-            if not target or not message_id:
+            if not str(item.get("target", "")).strip() or not str(item.get("message_id", "")).strip():
                 continue
             try:
-                client.delete_message(target, message_id)
-                deleted_ids.add((_normalize_todus_number(target), message_id))
-                deleted += 1
-            except Exception as exc:
+                user_id = int(item.get("user_id", 0) or 0)
+            except (TypeError, ValueError):
+                user_id = 0
+            task_id = str(item.get("task_id", "")).strip()
+            if user_id > 0 and task_id:
+                groups.setdefault((user_id, task_id), []).append(dict(item))
+            else:
+                singles.append(dict(item))
+
+        due_groups: list[tuple[int, str, list[dict], dict | None]] = []
+        total = 0
+        failed = 0
+        for (user_id, task_id), group in groups.items():
+            row = sync_api.delivery_for_user(user_id, task_id)
+            row_expiry = sync_api.delivery_expiration_timestamp(row) if row else None
+            entry_expiries = [_todus_message_expiry(item) for item in group]
+            expiry = row_expiry or (max((value for value in entry_expiries if value is not None), default=None))
+            if expiry is None or expiry > now_epoch:
+                continue
+            total += len(group)
+            if row is not None:
+                parts = row.get("parts")
+                complete_registry = isinstance(parts, list) and len(parts) == len(group)
+                if row.get("storage_backend", "todus_native") != "todus_native" or not complete_registry:
+                    failed += len(group)
+                    log.warning("Se conserva entrega ToDus vencida sin registro completo user=%s task=%s", user_id, task_id)
+                    continue
+            due_groups.append((user_id, task_id, group, row))
+
+        due_singles = []
+        for item in singles:
+            expiry = _todus_message_expiry(item)
+            if expiry is not None and expiry <= now_epoch:
+                due_singles.append(item)
+        total += len(due_singles)
+        if not due_groups and not due_singles:
+            return total, 0, failed
+
+        client = None
+        deleted = 0
+
+        def delete_unmarked(items: list[dict], task_label: str) -> tuple[bool, set[tuple[str, str, int, str]]]:
+            nonlocal client, deleted, failed
+            all_ok = True
+            newly_deleted = set()
+            for item in items:
+                if item.get("deleted_at"):
+                    continue
+                target = _normalize_todus_number(item.get("target", ""))
+                message_id = str(item.get("message_id", "")).strip()
+                if not target or not message_id:
+                    all_ok = False
+                    failed += 1
+                    continue
+                try:
+                    if client is None:
+                        client = get_todus_client()
+                    deleted_ok, client = _delete_todus_message_with_retry(
+                        client, target, message_id, task_label,
+                    )
+                except Exception as exc:
+                    log.warning("No se pudo preparar el borrado ToDus %s (%s).", message_id, type(exc).__name__)
+                    deleted_ok = False
+                if deleted_ok:
+                    key = _todus_message_record_key(item)
+                    newly_deleted.add(key)
+                    deleted += 1
+                else:
+                    all_ok = False
+                    failed += 1
+            _mark_todus_messages_deleted(newly_deleted, marked_at)
+            return all_ok, newly_deleted
+
+        for user_id, task_id, group, expected_row in due_groups:
+            all_ok, _ = delete_unmarked(group, task_id)
+            if not all_ok:
+                continue
+            current_row = sync_api.delivery_for_user(user_id, task_id)
+            if current_row is not None and current_row != expected_row:
                 failed += 1
-                log.warning("No se pudo borrar el mensaje ToDus %s (%s).", message_id, type(exc).__name__)
-        if deleted_ids:
-            with _todus_sent_messages_lock:
-                current_data = _load_json(TODUS_SENT_MESSAGES_FILE)
-                current = current_data.get("messages", []) if isinstance(current_data, dict) else []
-                if not isinstance(current, list):
-                    current = []
-                remaining = []
-                for item in current:
-                    if not isinstance(item, dict):
-                        continue
-                    key = (_normalize_todus_number(item.get("target", "")),
-                           str(item.get("message_id", "")).strip())
-                    if key not in deleted_ids:
-                        remaining.append(item)
-                _save_json(TODUS_SENT_MESSAGES_FILE, {"messages": remaining})
-        return len(entries), deleted, failed
+                log.warning("Se conserva fila de entrega ToDus cambiada durante la expiración user=%s task=%s", user_id, task_id)
+                continue
+            if current_row is not None and not sync_api.remove_delivery_for_user(user_id, task_id, expected_row):
+                failed += 1
+                continue
+            history_rows = get_task_history(user_id, limit=50)
+            has_history = any(isinstance(row, dict) and row.get("task_id") == task_id for row in history_rows)
+            if has_history and not delete_task_history_by_task_id(user_id, task_id):
+                failed += 1
+                continue
+            _remove_todus_message_records({_todus_message_record_key(item) for item in group})
+
+        for item in due_singles:
+            all_ok, _ = delete_unmarked([item], str(item.get("task_id", "ttl")))
+            if all_ok:
+                _remove_todus_message_records({_todus_message_record_key(item)})
+        return total, deleted, failed
 
 
 def todus_messages_for_delivery(user_id: int, task_id: str) -> list[dict]:
@@ -4809,41 +4966,31 @@ def delete_todus_messages_for_delivery(user_id: int, task_id: str) -> tuple[int,
             return 0, 0, False
         client = get_todus_client()
         deleted_ids = set()
+        newly_deleted_keys = set()
         deleted = 0
         failed = 0
         for item in selected:
             target = _normalize_todus_number(item.get("target", ""))
             message_id = str(item.get("message_id", "")).strip()
+            if item.get("deleted_at"):
+                deleted_ids.add((target, message_id))
+                deleted += 1
+                continue
             deleted_ok, client = _delete_todus_message_with_retry(
                 client, target, message_id, task_id,
             )
             if deleted_ok:
                 deleted_ids.add((target, message_id))
+                newly_deleted_keys.add(_todus_message_record_key(item))
                 deleted += 1
             else:
                 failed += 1
-        if deleted_ids:
-            with _todus_sent_messages_lock:
-                current_data = _load_json(TODUS_SENT_MESSAGES_FILE)
-                current = current_data.get("messages", []) if isinstance(current_data, dict) else []
-                if not isinstance(current, list):
-                    current = []
-                remaining = []
-                for item in current:
-                    if not isinstance(item, dict):
-                        continue
-                    try:
-                        record_user = int(item.get("user_id", 0) or 0)
-                    except (TypeError, ValueError):
-                        record_user = 0
-                    key = (_normalize_todus_number(item.get("target", "")),
-                           str(item.get("message_id", "")).strip())
-                    if (record_user == int(user_id)
-                            and str(item.get("task_id", "")) == str(task_id)
-                            and key in deleted_ids):
-                        continue
-                    remaining.append(item)
-                _save_json(TODUS_SENT_MESSAGES_FILE, {"messages": remaining})
+        if failed == 0 and deleted == len(selected):
+            _remove_todus_message_records({_todus_message_record_key(item) for item in selected})
+        else:
+            _mark_todus_messages_deleted(
+                newly_deleted_keys, datetime.now(timezone.utc).isoformat(),
+            )
         return len(selected), deleted, failed == 0 and deleted == len(selected)
 
 
@@ -4870,39 +5017,31 @@ def delete_todus_messages_for_user(user_id: int) -> tuple[int, int, bool]:
             return 0, 0, True
         client = get_todus_client()
         deleted_ids = set()
+        newly_deleted_keys = set()
         deleted = 0
         failed = 0
         for item in selected:
             target = _normalize_todus_number(item.get("target", ""))
             message_id = str(item.get("message_id", "")).strip()
+            if item.get("deleted_at"):
+                deleted_ids.add((target, message_id))
+                deleted += 1
+                continue
             deleted_ok, client = _delete_todus_message_with_retry(
                 client, target, message_id, "user-clear",
             )
             if deleted_ok:
                 deleted_ids.add((target, message_id))
+                newly_deleted_keys.add(_todus_message_record_key(item))
                 deleted += 1
             else:
                 failed += 1
-        if deleted_ids:
-            with _todus_sent_messages_lock:
-                current_data = _load_json(TODUS_SENT_MESSAGES_FILE)
-                current = current_data.get("messages", []) if isinstance(current_data, dict) else []
-                if not isinstance(current, list):
-                    current = []
-                remaining = []
-                for item in current:
-                    if not isinstance(item, dict):
-                        continue
-                    try:
-                        record_user = int(item.get("user_id", 0) or 0)
-                    except (TypeError, ValueError):
-                        record_user = 0
-                    key = (_normalize_todus_number(item.get("target", "")),
-                           str(item.get("message_id", "")).strip())
-                    if record_user == int(user_id) and key in deleted_ids:
-                        continue
-                    remaining.append(item)
-                _save_json(TODUS_SENT_MESSAGES_FILE, {"messages": remaining})
+        if failed == 0 and deleted == len(selected):
+            _remove_todus_message_records({_todus_message_record_key(item) for item in selected})
+        else:
+            _mark_todus_messages_deleted(
+                newly_deleted_keys, datetime.now(timezone.utc).isoformat(),
+            )
         return len(selected), deleted, failed == 0 and deleted == len(selected)
 
 
@@ -5021,6 +5160,7 @@ def deliver_part_via_todus(part_path: Path, part_name: str, part_size: int,
                     timeout=3600,
                 )
                 response.raise_for_status()
+            stage = "enviar_mensaje"
             message_id = client.send_file_message(
                 target_number, download_url, file_type,
                 caption=part_name, file_name=part_name, file_size=part_size,
@@ -5429,6 +5569,10 @@ async def process_task(job: TransferTask, application: Application) -> None:
                 "urls": [job.part_urls[i] for i in sorted(job.part_urls.keys()) if job.part_urls[i]],
                 "completed_at": completed_at.isoformat(),
                 "expires_at": expires_at,
+                "storage_backend": (
+                    "todus_native" if job.delivery_mode == "todus" else
+                    "s3" if job.delivery_mode == "s3" else str(job.delivery_mode)
+                ),
                 "storage_duration_hours": storage_hours,
                 "duration": max(0, job.updated_at - job.created_at),
                 "state": "done",
@@ -5440,13 +5584,16 @@ async def process_task(job: TransferTask, application: Application) -> None:
             try:
                 delivered_parts = [job.part_urls[i] for i in sorted(job.part_urls) if job.part_urls[i]]
                 registered_messages = todus_messages_for_delivery(job.user_id, job.task_id)
+                delivery_expires_at = int(completed_at.timestamp()) + sync_api.TODUS_NATIVE_DELIVERY_TTL_SECONDS
                 record_delivery(
                     job.user_id,
                     job.task_id,
                     filename,
                     size,
                     delivered_parts,
+                    storage_backend="todus_native",
                     remote_delete_supported=len(registered_messages) == len(delivered_parts),
+                    expires_at=delivery_expires_at,
                 )
             except Exception as e:
                 log.warning("No se pudo publicar la entrega para Tod4S3 Sync: %s", type(e).__name__)

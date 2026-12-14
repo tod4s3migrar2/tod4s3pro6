@@ -18,6 +18,7 @@ STATE_FILE = Path(os.getenv("SYNC_APP_STATE_FILE", str(DATA_DIR / "sync_app.json
 _LOCK = threading.RLock()
 _PAIRING_TTL = 10 * 60
 _TOKEN_TTL = 365 * 24 * 60 * 60  # caduca tras un año sin actividad, no desde el pairing inicial
+TODUS_NATIVE_DELIVERY_TTL_SECONDS = 12 * 60 * 60
 
 
 def _default_state() -> dict[str, Any]:
@@ -396,9 +397,26 @@ def claim_premium_activation_token(token: str, user_id: int, device_id: str,
         return True, "verified"
 
 
+def delivery_expiration_timestamp(row: dict[str, Any]) -> int | None:
+    """Return the fixed native-ToDus expiry, including a safe fallback for legacy rows."""
+    if not isinstance(row, dict) or row.get("storage_backend", "todus_native") != "todus_native":
+        return None
+    try:
+        expires_at = int(row.get("expires_at", 0) or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
+    if expires_at > 0:
+        return expires_at
+    try:
+        created_at = int(row.get("created_at", 0) or 0)
+    except (TypeError, ValueError):
+        created_at = 0
+    return created_at + TODUS_NATIVE_DELIVERY_TTL_SECONDS if created_at > 0 else None
+
+
 def record_delivery(user_id: int, task_id: str, filename: str, size: int,
                     parts: list[str], *, storage_backend: str = "todus_native",
-                    remote_delete_supported: bool = False,
+                    remote_delete_supported: bool = False, expires_at: int | None = None,
                     kind: str | None = None, version_code: int | None = None,
                     version_name: str | None = None, sha256: str | None = None) -> None:
     """Publica una entrega reciente para el usuario vinculado."""
@@ -410,7 +428,8 @@ def record_delivery(user_id: int, task_id: str, filename: str, size: int,
         deliveries = state["deliveries"].get(key, [])
         if not isinstance(deliveries, list):
             deliveries = []
-        deliveries.insert(0, {
+        created_at = int(time.time())
+        delivery = {
             "task_id": str(task_id),
             "source": "tod4s3_bot",
             "storage_backend": storage_backend if storage_backend in {"todus_native", "s3"} else "todus_native",
@@ -418,8 +437,16 @@ def record_delivery(user_id: int, task_id: str, filename: str, size: int,
             "filename": str(filename or "archivo")[:180],
             "size": max(0, int(size or 0)),
             "parts": [str(url) for url in parts if str(url).startswith("https://")],
-            "created_at": int(time.time()),
-        })
+            "created_at": created_at,
+        }
+        if delivery["storage_backend"] == "todus_native":
+            try:
+                delivery["expires_at"] = int(expires_at) if expires_at is not None else (
+                    created_at + TODUS_NATIVE_DELIVERY_TTL_SECONDS
+                )
+            except (TypeError, ValueError):
+                delivery["expires_at"] = created_at + TODUS_NATIVE_DELIVERY_TTL_SECONDS
+        deliveries.insert(0, delivery)
         if kind:
             deliveries[0]["kind"] = str(kind)[:40]
         if version_code is not None:
@@ -441,11 +468,17 @@ def deliveries_for_token(token: str) -> list[dict[str, Any]] | None:
         rows = state["deliveries"].get(str(user_id), [])
         if not isinstance(rows, list):
             return []
-        return [
-            ({**row, "source": "tod4s3_bot"} if "source" not in row else row)
-            for row in rows
-            if isinstance(row, dict) and row.get("source", "tod4s3_bot") == "tod4s3_bot"
-        ]
+        result = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("source", "tod4s3_bot") != "tod4s3_bot":
+                continue
+            copy_row = dict(row)
+            copy_row.setdefault("source", "tod4s3_bot")
+            expiry = delivery_expiration_timestamp(copy_row)
+            if expiry is not None:
+                copy_row["expires_at"] = expiry
+            result.append(copy_row)
+        return result
 
 
 def deliveries_for_user(user_id: int) -> list[dict[str, Any]]:
