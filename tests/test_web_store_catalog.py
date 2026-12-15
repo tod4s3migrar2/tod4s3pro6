@@ -64,7 +64,11 @@ def test_mobile_catalog_only_returns_active_app_visible_product_metadata(app_ser
     monkeypatch.setattr(
         web_store,
         "_PROFILE_CHECKER",
-        lambda _user_id: {"referrals": 3, "referral_earned": 90, "referral_spent": 13},
+        lambda _user_id: {
+            "referrals": 3, "referral_earned": 90, "referral_spent": 13,
+            "purchase_points_balance": 4, "purchase_points_earned": 8,
+            "purchase_points_spent": 4,
+        },
     )
     monkeypatch.setattr(web_store, "_STORE_ORDERS", lambda _user_id: [])
 
@@ -76,6 +80,9 @@ def test_mobile_catalog_only_returns_active_app_visible_product_metadata(app_ser
     assert payload["referrals"] == 3
     assert payload["referral_earned"] == 90
     assert payload["referral_spent"] == 13
+    assert payload["purchase_points_balance"] == 4
+    assert payload["purchase_points_earned"] == 8
+    assert payload["purchase_points_spent"] == 4
     assert payload["catalog"] == [{
         "id": "visible-1", "kind": "file", "title": "Guía real",
         "description": "Descripción publicada",
@@ -124,7 +131,8 @@ def test_mobile_referral_endpoint_uses_real_backend_link(app_server, monkeypatch
         lambda _user_id: {
             "premium": False, "plan": "free", "expires": "", "expires_at": "",
             "days_remaining": None, "referrals": 3, "referral_earned": 90,
-            "referral_spent": 13,
+            "referral_spent": 13, "purchase_points_balance": 4,
+            "purchase_points_earned": 8, "purchase_points_spent": 4,
         },
     )
     monkeypatch.setattr(
@@ -137,6 +145,7 @@ def test_mobile_referral_endpoint_uses_real_backend_link(app_server, monkeypatch
 
     assert payload["referral_link"] == "https://t.me/Tod4S3Bot?start=ref_4242"
     assert payload["referrals"] == 3
+    assert payload["purchase_points_balance"] == 4
 
 
 def test_mobile_redemption_returns_delivery_result_and_safe_order(app_server, monkeypatch):
@@ -176,6 +185,7 @@ def test_mobile_redemption_returns_delivery_result_and_safe_order(app_server, mo
 def test_mobile_cash_order_uses_manual_bot_payment_flow(app_server, monkeypatch):
     order = {
         "id": "order-2", "user_id": 4242, "item_id": "file-2", "status": "awaiting_method",
+        "original_price_cup": 120, "discount_cup": 20, "purchase_points_used": 1,
         "amount_cup": 100, "amount_referral": 0,
         "item": {"id": "file-2", "kind": "file", "title": "Manual", "filename": "manual.pdf"},
     }
@@ -183,8 +193,8 @@ def test_mobile_cash_order_uses_manual_bot_payment_flow(app_server, monkeypatch)
     notified = []
     monkeypatch.setattr(
         web_store, "_STORE_CASH_ORDER",
-        lambda user_id, item_id, name, username, request_id: (
-            created.append((user_id, item_id, request_id)) or order
+        lambda user_id, item_id, name, username, request_id, use_points: (
+            created.append((user_id, item_id, request_id, use_points)) or order
         ),
     )
     monkeypatch.setattr(
@@ -194,14 +204,52 @@ def test_mobile_cash_order_uses_manual_bot_payment_flow(app_server, monkeypatch)
 
     with urlopen(_authorized(
         f"{app_server}/api/app/store/order", "POST",
-        {"item_id": "file-2", "request_id": "d" * 32},
+        {"item_id": "file-2", "request_id": "d" * 32, "use_purchase_points": True},
     ), timeout=3) as response:
         payload = json.loads(response.read())
 
     assert response.status == 201
     assert payload["ok"] is True and payload["notified"] is True
-    assert created == [(4242, "file-2", "d" * 32)]
+    assert created == [(4242, "file-2", "d" * 32, True)]
     assert notified == [order]
+
+
+def test_mobile_cash_order_fully_covered_by_points_delivers_once_on_idempotent_retry(app_server, monkeypatch):
+    order = {
+        "id": "order-free", "user_id": 4242, "item_id": "file-free", "status": "processing",
+        "original_price_cup": 100, "discount_cup": 100, "purchase_points_used": 50,
+        "amount_cup": 0, "amount_referral": 0,
+        "item": {"id": "file-free", "kind": "file", "title": "Gratis con puntos", "filename": "free.pdf"},
+    }
+    created = []
+    delivered = []
+    notified = []
+    monkeypatch.setattr(
+        web_store, "_STORE_CASH_ORDER",
+        lambda user_id, item_id, name, username, request_id, use_points:
+            created.append((request_id, use_points)) or dict(order),
+    )
+    monkeypatch.setattr(web_store, "_STORE_CASH_ORDER_NOTIFIER", lambda value: notified.append(value) or True)
+    monkeypatch.setattr(
+        web_store, "_STORE_DELIVER_ORDER",
+        lambda value: delivered.append(value["id"]) or order.update(status="delivered") or True,
+    )
+    monkeypatch.setattr(web_store, "_STORE_ORDER", lambda _user_id, _order_id: dict(order))
+
+    request_body = {"item_id": "file-free", "request_id": "f" * 32, "use_purchase_points": True}
+    for _ in range(2):
+        with urlopen(_authorized(f"{app_server}/api/app/store/order", "POST", request_body), timeout=3) as response:
+            payload = json.loads(response.read())
+        assert response.status == 201
+        assert payload["ok"] is True
+        assert payload["delivered"] is True
+        assert payload["notified"] is True
+        assert payload["order"]["amount_cup"] == 0
+        assert payload["order"]["discount_cup"] == 100
+
+    assert created == [("f" * 32, True), ("f" * 32, True)]
+    assert delivered == ["order-free"]
+    assert notified == []
 
 
 def test_mobile_redemption_does_not_charge_when_delivery_bridge_is_unavailable(app_server, monkeypatch):

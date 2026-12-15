@@ -41,7 +41,7 @@ _APP_UPDATE_BAN_NOTIFIER: Callable[[dict], None] | None = None
 _STORE_CATALOG: Callable[[], list[dict]] | None = None
 _STORE_APP_CATALOG: Callable[[], list[dict]] | None = None
 _STORE_BALANCE: Callable[[int], int] | None = None
-_STORE_CASH_ORDER: Callable[[int, str, str, str | None, str], dict | None] | None = None
+_STORE_CASH_ORDER: Callable[[int, str, str, str | None, str, bool], dict | None] | None = None
 _STORE_REDEEM: Callable[[int, str, str, str | None, str], tuple[bool, str, dict | None, int]] | None = None
 _STORE_CASH_ORDER_NOTIFIER: Callable[[dict], bool] | None = None
 _STORE_DELIVER_ORDER: Callable[[dict], bool] | None = None
@@ -1174,7 +1174,9 @@ def _safe_app_catalog_order(order: object) -> dict | None:
     safe_item = {key: item.get(key) for key in ("id", "kind", "title", "filename") if key in item}
     return {
         key: order.get(key)
-        for key in ("id", "item_id", "status", "method", "amount_cup", "amount_referral", "created_at")
+        for key in ("id", "item_id", "status", "method", "amount_cup", "amount_referral",
+                    "original_price_cup", "discount_cup", "purchase_points_used",
+                    "purchase_point_awarded", "created_at")
         if key in order
     } | {"item": safe_item}
 
@@ -1229,7 +1231,8 @@ class StoreHandler(SimpleHTTPRequestHandler):
                     if (safe_order := _safe_app_catalog_order(order))
                 ]
                 metrics = {}
-                for key in ("referrals", "referral_earned", "referral_spent"):
+                for key in ("referrals", "referral_earned", "referral_spent",
+                            "purchase_points_balance", "purchase_points_earned", "purchase_points_spent"):
                     value = profile.get(key)
                     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                         metrics[key] = value
@@ -1412,7 +1415,8 @@ class StoreHandler(SimpleHTTPRequestHandler):
                     payload["store_balance"] = max(0, int(_STORE_BALANCE(user_id)))
                 except Exception:
                     payload["store_balance"] = 0
-            for key in ("referrals", "referral_earned", "referral_spent"):
+            for key in ("referrals", "referral_earned", "referral_spent",
+                        "purchase_points_balance", "purchase_points_earned", "purchase_points_spent"):
                 value = profile.get(key)
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                     payload[key] = value
@@ -1921,8 +1925,9 @@ class StoreHandler(SimpleHTTPRequestHandler):
             if _STORE_CASH_ORDER is None or _STORE_CASH_ORDER_NOTIFIER is None:
                 self._json_response({"ok": False, "error": "store_unavailable"}, 503)
                 return
+            use_purchase_points = body.get("use_purchase_points") is True
             try:
-                order = _STORE_CASH_ORDER(user_id, item_id, name, username, request_id)
+                order = _STORE_CASH_ORDER(user_id, item_id, name, username, request_id, use_purchase_points)
             except Exception:
                 order = None
             if isinstance(order, dict) and order.get("_pending") is True:
@@ -1931,17 +1936,37 @@ class StoreHandler(SimpleHTTPRequestHandler):
             if not order:
                 self._json_response({"ok": False, "error": "item_unavailable"}, 409)
                 return
+            delivered = False
+            if int(order.get("amount_cup", 0) or 0) <= 0:
+                if _STORE_DELIVER_ORDER is None:
+                    self._json_response({"ok": False, "error": "store_unavailable"}, 503)
+                    return
+                if order.get("status") == "delivered":
+                    delivered = True
+                else:
+                    try:
+                        delivered = bool(_STORE_DELIVER_ORDER(order))
+                    except Exception:
+                        delivered = False
+                if _STORE_ORDER is not None and order.get("id"):
+                    try:
+                        order = _STORE_ORDER(user_id, str(order["id"])) or order
+                    except Exception:
+                        pass
             safe_order = _safe_app_catalog_order(order)
             if not safe_order:
                 self._json_response({"ok": False, "error": "item_unavailable"}, 409)
                 return
-            try:
-                notified = bool(_STORE_CASH_ORDER_NOTIFIER(order))
-            except Exception:
-                notified = False
+            if int(order.get("amount_cup", 0) or 0) <= 0:
+                notified = delivered
+            else:
+                try:
+                    notified = bool(_STORE_CASH_ORDER_NOTIFIER(order))
+                except Exception:
+                    notified = False
             self._json_response({"ok": True, "order": safe_order,
                                  "payment": {"number": "58449084", "card": "9227069995422782"},
-                                 "notified": notified}, 201)
+                                 "notified": notified, "delivered": delivered}, 201)
             return
         if parsed.path == "/api/app/download":
             payload, status = _dispatch_app_task(token, "enqueue", body)
@@ -2060,7 +2085,7 @@ def start_store_server(
     profile_photo_checker: Callable[[int], bytes | None] | None = None,
     store_catalog: Callable[[], list[dict]] | None = None,
     store_balance: Callable[[int], int] | None = None,
-    store_cash_order: Callable[[int, str, str, str | None, str], dict | None] | None = None,
+    store_cash_order: Callable[[int, str, str, str | None, str, bool], dict | None] | None = None,
     store_redeem: Callable[[int, str, str, str | None, str], tuple[bool, str, dict | None, int]] | None = None,
     store_orders: Callable[[int], list[dict]] | None = None,
     store_order: Callable[[int, str], dict | None] | None = None,

@@ -649,17 +649,9 @@ async def publish_channel_notice(
     """Publica un aviso de actividad sin exponer IDs ni enlaces privados."""
     try:
         lines = list(body.splitlines() if isinstance(body, str) else body)
-        if include_site_promo and PUBLIC_SITE_URL:
-            lines.extend([
-                "",
-                "🌐 web opcional para comprar",
-                "planes ilimitados.",
-                "bot sigue gratis por referidos.",
-                "no te preocupes, es opcional.",
-            ])
+        if include_site_promo:
             rows = [list(row) for row in getattr(reply_markup, "inline_keyboard", [])] if reply_markup else []
-            rows.append([InlineKeyboardButton("🔗 Link de la web", url=PUBLIC_SITE_URL, style="success")])
-            rows.append([InlineKeyboardButton("💬 Escribir al administrador", url="https://t.me/Niku_Blade", style="primary")])
+            rows.append([InlineKeyboardButton("💬 Contactar al administrador", url="https://t.me/Niku_Blade", style="primary")])
             reply_markup = InlineKeyboardMarkup(rows)
         await bot_obj.send_message(
             chat_id=PUBLIC_CHANNEL_ID,
@@ -846,6 +838,70 @@ def _store_read() -> dict:
 def _store_write(data: dict) -> None:
     if not _save_json_checked(STORE_DATA_FILE, data):
         raise OSError("store_write_failed")
+
+
+PURCHASE_POINT_DISCOUNT_PERCENT = 2
+PURCHASE_POINTS_MAX_PER_ORDER = 50
+
+
+def _record_purchase_point_movement(data: dict, user_id: int, delta: int,
+                                    kind: str, movement_id: str) -> bool:
+    """Update the separate purchase-points wallet idempotently inside store.json."""
+    if user_id <= 0 or delta == 0 or kind not in {"earned", "spent", "refund"}:
+        return False
+    balances = data.setdefault("purchase_points_balances", {})
+    ledger = data.setdefault("purchase_points_movements", {})
+    if not isinstance(balances, dict):
+        balances = {}
+        data["purchase_points_balances"] = balances
+    if not isinstance(ledger, dict):
+        ledger = {}
+        data["purchase_points_movements"] = ledger
+    key = str(movement_id)
+    if key in ledger:
+        return False
+    try:
+        balance = max(0, int(balances.get(str(user_id), 0) or 0))
+    except (TypeError, ValueError):
+        balance = 0
+    if balance + delta < 0:
+        return False
+    balances[str(user_id)] = balance + int(delta)
+    ledger[key] = {
+        "id": key, "user_id": int(user_id), "delta": int(delta),
+        "kind": kind, "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    return True
+
+
+def purchase_points_stats(user_id: int) -> dict:
+    """Return loyalty points only; referral balance remains in users.json."""
+    with _STORE_LOCK:
+        data = _store_read()
+        balances = data.get("purchase_points_balances", {})
+        movements = data.get("purchase_points_movements", {})
+        try:
+            balance = max(0, int(balances.get(str(int(user_id)), 0) or 0)) if isinstance(balances, dict) else 0
+        except (TypeError, ValueError):
+            balance = 0
+        rows = [row for row in movements.values()
+                if isinstance(row, dict) and int(row.get("user_id", 0) or 0) == int(user_id)] \
+            if isinstance(movements, dict) else []
+        earned = sum(max(0, int(row.get("delta", 0) or 0))
+                     for row in rows if row.get("kind") == "earned")
+        spent = sum(max(0, -int(row.get("delta", 0) or 0))
+                    for row in rows if row.get("kind") == "spent")
+        refunded = sum(max(0, int(row.get("delta", 0) or 0))
+                       for row in rows if row.get("kind") == "refund")
+        return {"balance": balance, "earned": earned, "spent": max(0, spent - refunded)}
+
+
+def purchase_point_discount(price_cup: int, available_points: int) -> tuple[int, int]:
+    """Round the 2%-per-point discount to whole CUP; do not consume a zero-value point."""
+    price = max(0, int(price_cup or 0))
+    points = min(PURCHASE_POINTS_MAX_PER_ORDER, max(0, int(available_points or 0)))
+    discount = min(price, (price * points * PURCHASE_POINT_DISCOUNT_PERCENT + 50) // 100)
+    return (points, discount) if discount > 0 else (0, 0)
 
 
 def store_premium_catalog() -> list[dict]:
@@ -1164,7 +1220,8 @@ def store_registered_buyer_identity(user_id: int, fallback_name: str,
 
 
 def store_create_cash_order(user_id: int, item_id: str, name: str, username: str | None, *,
-                            item_lookup=store_get_item, request_id: str | None = None) -> dict | None:
+                            item_lookup=store_get_item, request_id: str | None = None,
+                            use_purchase_points: bool = False) -> dict | None:
     if user_id <= 0 or (request_id and not re.fullmatch(r"[a-f0-9]{32}", request_id)):
         return None
     with _STORE_LOCK:
@@ -1185,17 +1242,35 @@ def store_create_cash_order(user_id: int, item_id: str, name: str, username: str
         if not item or int(item.get("price_cup", 0) or 0) <= 0:
             return None
         gross = int(item["price_cup"])
-        commission = max(0, round(gross * 0.05)) if item.get("kind") == "file" else 0
+        order_id = uuid.uuid4().hex[:12]
+        points_used = 0
+        discount_cup = 0
+        if use_purchase_points:
+            balances = data.get("purchase_points_balances", {})
+            try:
+                available_points = max(0, int(balances.get(str(user_id), 0) or 0)) if isinstance(balances, dict) else 0
+            except (TypeError, ValueError):
+                available_points = 0
+            points_used, discount_cup = purchase_point_discount(gross, available_points)
+            if points_used and not _record_purchase_point_movement(
+                    data, user_id, -points_used, "spent", f"order:{order_id}:points-spent"):
+                return None
+        amount_cup = max(0, gross - discount_cup)
+        commission = max(0, round(amount_cup * 0.05)) if item.get("kind") == "file" else 0
         order = {
-            "id": uuid.uuid4().hex[:12], "user_id": int(user_id),
+            "id": order_id, "user_id": int(user_id),
             "buyer_name": str(name or "Usuario")[:80],
             "username": str(username or "").lstrip("@")[:64],
             "buyer_phone": get_user_todus_number(user_id),
-            "item_id": str(item_id), "item": item, "method": "",
-            "amount_cup": gross, "amount_referral": 0,
+            "item_id": str(item_id), "item": item,
+            "original_price_cup": gross, "amount_cup": amount_cup,
+            "discount_cup": discount_cup, "purchase_points_used": points_used,
+            "amount_referral": 0,
             "commission_rate": 0.05 if item.get("kind") == "file" else 0,
-            "commission_cup": commission, "net_cup": gross - commission,
-            "status": "awaiting_method", "created_at": datetime.now(timezone.utc).isoformat(),
+            "commission_cup": commission, "net_cup": amount_cup - commission,
+            "method": "puntos de compra" if amount_cup == 0 else "",
+            "status": "processing" if amount_cup == 0 else "awaiting_method",
+            "created_at": datetime.now(timezone.utc).isoformat(),
         }
         if request_id:
             order["idempotency_key"] = request_id
@@ -1209,14 +1284,15 @@ def store_create_cash_order(user_id: int, item_id: str, name: str, username: str
 
 
 def store_create_catalog_cash_order(user_id: int, item_id: str, name: str,
-                                   username: str | None, request_id: str | None = None) -> dict | None:
+                                   username: str | None, request_id: str | None = None,
+                                   use_purchase_points: bool = False) -> dict | None:
     """App-only order adapter; Premium purchases belong to the plans flow."""
     if not store_get_app_product(item_id):
         return None
     name, username = store_registered_buyer_identity(user_id, name, username)
     order = store_create_cash_order(
         user_id, item_id, name, username, item_lookup=store_get_app_product,
-        request_id=request_id,
+        request_id=request_id, use_purchase_points=use_purchase_points,
     )
     if order is None and store_open_order_for_user(user_id):
         return {"_pending": True}
@@ -1250,6 +1326,17 @@ def store_update_order(order_id: str, **fields) -> dict | None:
         for order in data.get("orders", []):
             if isinstance(order, dict) and str(order.get("id")) == str(order_id):
                 order.update(fields)
+                user_id = int(order.get("user_id", 0) or 0)
+                if fields.get("status") in {"cancelled", "rejected"}:
+                    points_used = max(0, int(order.get("purchase_points_used", 0) or 0))
+                    if points_used:
+                        _record_purchase_point_movement(
+                            data, user_id, points_used, "refund", f"order:{order_id}:points-refund",
+                        )
+                if fields.get("status") == "delivered" and not order.get("purchase_point_awarded"):
+                    if _record_purchase_point_movement(
+                            data, user_id, 1, "earned", f"order:{order_id}:point-earned"):
+                        order["purchase_point_awarded"] = True
                 order["updated_at"] = datetime.now(timezone.utc).isoformat()
                 try:
                     _store_write(data)
@@ -3826,6 +3913,8 @@ def store_item_text(item: dict, user_id: int) -> str:
     referral_price = int(item.get("referral_price", 0) or 0)
     lines.append(f"Canje con referidos: {referral_price}$" if referral_price else "Canje con referidos: no disponible")
     lines.append(f"Tu saldo: {get_user_balance(user_id)}$")
+    points = purchase_points_stats(user_id)["balance"]
+    lines.append(f"Puntos de compra: {points} · cada punto reduce un 2% en una compra CUP")
     return f"{card('🧾 detalle del plan' if is_premium else '🧾 detalle del artículo', lines)}\n\n{BOT_FOOTER}"
 
 
@@ -3849,6 +3938,24 @@ def store_payment_method_keyboard(order_id: str) -> InlineKeyboardMarkup:
         [btn("📱 Saldo móvil", callback_data=f"store:method:saldo:{order_id}")],
         [btn("❌ cancelar", callback_data=f"store:cancel:{order_id}")],
     ])
+
+
+def store_cash_order_user_text(order: dict) -> str:
+    item = order.get("item", {}) if isinstance(order.get("item"), dict) else {}
+    points = max(0, int(order.get("purchase_points_used", 0) or 0))
+    discount = max(0, int(order.get("discount_cup", 0) or 0))
+    original = max(0, int(order.get("original_price_cup", order.get("amount_cup", 0)) or 0))
+    amount = max(0, int(order.get("amount_cup", 0) or 0))
+    label = "Plan" if item.get("kind") == "premium" else "Artículo"
+    lines = [f"{label}: {item.get('title', 'Producto')}", f"Precio original: {original} CUP"]
+    if discount:
+        lines += [f"Puntos usados: {points}", f"Descuento aplicado: {discount} CUP"]
+    lines.append(f"Importe final: {amount} CUP")
+    if amount == 0:
+        lines += ["", "El precio quedó cubierto con puntos; no tienes que enviar comprobante."]
+        return card("✅ compra cubierta con puntos", lines)
+    lines += ["", "Elige Transfermóvil o saldo móvil.", "Después envía el comprobante en este chat.", "", *payment_details_lines()]
+    return card("💳 pedido en CUP", lines)
 
 
 def store_admin_keyboard() -> InlineKeyboardMarkup:
@@ -4023,8 +4130,15 @@ def store_order_notice_text(order: dict, title: str | None = None) -> str:
         f"{'Plan' if is_premium else 'Artículo'}: {html.escape(str(item.get('title', 'Producto'))[:80], quote=False)}",
         f"Método: {html.escape(str(order.get('method') or 'pendiente'), quote=False)}",
     ]
-    if order.get("amount_cup"):
-        lines.append(f"Importe: {int(order['amount_cup'])} CUP")
+    if ("original_price_cup" in order
+            or ("amount_cup" in order and order.get("amount_cup") not in (None, 0))):
+        original = max(0, int(order.get("original_price_cup", order["amount_cup"]) or 0))
+        points = max(0, int(order.get("purchase_points_used", 0) or 0))
+        discount = max(0, int(order.get("discount_cup", 0) or 0))
+        if discount:
+            lines.append(f"Precio original: {original} CUP")
+            lines.append(f"Puntos usados: {points} · descuento: {discount} CUP")
+        lines.append(f"Importe final: {int(order['amount_cup'])} CUP")
     if order.get("amount_referral"):
         lines.append(f"Canje con referidos: {int(order['amount_referral'])}$")
     lines += [f"Estado: {html.escape(str(order.get('status', '')), quote=False)}",
@@ -4103,6 +4217,36 @@ async def deliver_store_order(bot_obj, order: dict, actor_id: int | None = None)
         if failed:
             await notify_store_admins(bot_obj, failed)
         return False, "No se pudo entregar; el pedido quedó registrado para reintento."
+
+
+async def handle_store_cash_order_choice(query, context, item_id: str, use_purchase_points: bool) -> None:
+    user = query.from_user
+    if store_open_order_for_user(user.id):
+        await query.answer(sc("Termina o cancela primero tu pedido pendiente."), show_alert=True)
+        return
+    order = store_create_cash_order(
+        user.id, item_id,
+        getattr(user, "full_name", "") or getattr(user, "first_name", "Usuario"),
+        getattr(user, "username", None), use_purchase_points=use_purchase_points,
+    )
+    if not order:
+        await query.answer(sc("Este producto no se puede comprar en CUP."), show_alert=True)
+        return
+    await query.answer()
+    no_payment_due = int(order.get("amount_cup", 0) or 0) == 0
+    await edit_query_message_text(
+        query.message, store_cash_order_user_text(order),
+        reply_markup=(InlineKeyboardMarkup([]) if no_payment_due else
+                      InlineKeyboardMarkup(payment_details_keyboard() + [list(row) for row in
+                                                      store_payment_method_keyboard(order["id"]).inline_keyboard])),
+    )
+    if no_payment_due:
+        success, message = await deliver_store_order(context.bot, order)
+        if success:
+            schedule_data_backup(context.application, "compra de Tienda cubierta con puntos")
+        await context.bot.send_message(chat_id=user.id, text=sc(message))
+    else:
+        await notify_store_admins(context.bot, order)
 
 
 def download_menu_keyboard() -> InlineKeyboardMarkup:
@@ -5831,11 +5975,11 @@ async def process_task(job: TransferTask, application: Application) -> None:
             ]))
             await publish_channel_notice(
                 application.bot,
-                "📤 envío completado",
+                "📤 ENVÍO COMPLETADO",
                 [
-                    f"👤 usuario: {task_public_user_label(job)}",
-                    f"📦 tamaño enviado: {_size_label(size)}",
-                    "✅ entregado por todus.",
+                    f"👤 Destinatario: {task_public_user_label(job)}",
+                    f"📦 Tamaño enviado: {_size_label(size)}",
+                    "✅ Entrega completada por ToDus.",
                 ],
                 include_site_promo=True,
             )
@@ -5854,11 +5998,11 @@ async def process_task(job: TransferTask, application: Application) -> None:
             )
             await publish_channel_notice(
                 application.bot,
-                "📥 nueva descarga",
+                "📥 DESCARGA COMPLETADA",
                 [
-                    f"👤 usuario: {task_public_user_label(job)}",
-                    f"📦 tamaño: {_size_label(size)}",
-                    "✅ descarga completada.",
+                    f"👤 Solicitante: {task_public_user_label(job)}",
+                    f"📦 Tamaño: {_size_label(size)}",
+                    "✅ Archivo listo para descargar.",
                 ],
                 reply_markup=channel_download_keyboard([url for _, url in links]),
                 include_site_promo=True,
@@ -7487,37 +7631,47 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await edit_query_message_text(query.message, store_item_text(item, user.id),
                                       reply_markup=store_item_keyboard(item))
         return
+    if query.data.startswith("store:cashpoints:"):
+        parts = query.data.split(":", 3)
+        if len(parts) != 4 or parts[2] not in {"yes", "no"}:
+            await query.answer(sc("Selección no válida."), show_alert=True)
+            return
+        await handle_store_cash_order_choice(query, context, parts[3], parts[2] == "yes")
+        return
     if query.data.startswith("store:cash:"):
         item_id = query.data.split(":", 2)[2]
         active = store_open_order_for_user(user.id)
         if active:
             await query.answer(sc("Ya tienes un pedido sin terminar. Revisa el mensaje del bot."), show_alert=True)
             return
-        order = store_create_cash_order(
-            user.id, item_id,
-            getattr(user, "full_name", "") or getattr(user, "first_name", "Usuario"),
-            getattr(user, "username", None),
-        )
-        if not order:
+        item = store_get_item(item_id)
+        if not item or int(item.get("price_cup", 0) or 0) <= 0:
             await query.answer(sc("Este producto no se puede comprar en CUP."), show_alert=True)
             return
-        await query.answer()
-        await edit_query_message_text(
-            query.message,
-            card("💳 pedido en CUP", [
-                f"{'Plan' if order['item'].get('kind') == 'premium' else 'Artículo'}: {order['item']['title']}",
-                f"Importe: {order['amount_cup']} CUP",
-                "Elige Transfermóvil o saldo móvil.",
-                "Después envía el comprobante en este chat.",
-                "",
-                *payment_details_lines(),
-            ]),
-            reply_markup=InlineKeyboardMarkup(
-                payment_details_keyboard() + [list(row) for row in
-                                              store_payment_method_keyboard(order["id"]).inline_keyboard]
-            ),
-        )
-        await notify_store_admins(context.bot, order)
+        points = purchase_points_stats(user.id)["balance"]
+        points_to_use, discount = purchase_point_discount(int(item.get("price_cup", 0) or 0), points)
+        if points_to_use and discount:
+            price = int(item.get("price_cup", 0) or 0)
+            await query.answer()
+            await edit_query_message_text(
+                query.message,
+                card("🎟️ puntos de compra", [
+                    f"Puntos disponibles: {points}",
+                    "Cada punto reduce un 2% del precio.",
+                    f"Precio: {price} CUP",
+                    f"Rebaja si los usas: {discount} CUP",
+                    f"Total estimado: {max(0, price - discount)} CUP",
+                    "",
+                    "¿Quieres aplicar tus puntos a esta compra?",
+                ]),
+                reply_markup=InlineKeyboardMarkup([
+                    [btn("✅ Sí, usar puntos", callback_data=f"store:cashpoints:yes:{item_id}")],
+                    [btn("No, pagar completo", callback_data=f"store:cashpoints:no:{item_id}")],
+                    [btn("❌ cancelar", callback_data=f"store:item:{item_id}")],
+                ]),
+            )
+            return
+        await handle_store_cash_order_choice(query, context, item_id, False)
         return
     if query.data.startswith("store:method:"):
         parts = query.data.split(":", 3)
@@ -10936,14 +11090,7 @@ async def post_init(application: Application) -> None:
             return False
         await application.bot.send_message(
             chat_id=int(current.get("user_id", 0)),
-            text=card("💳 pedido en CUP", [
-                f"Artículo: {current['item']['title']}",
-                f"Importe: {current['amount_cup']} CUP",
-                "Elige Transfermóvil o saldo móvil.",
-                "Después envía el comprobante en este chat.",
-                "",
-                *payment_details_lines(),
-            ]),
+            text=store_cash_order_user_text(current),
             reply_markup=InlineKeyboardMarkup(
                 payment_details_keyboard() + [list(row) for row in
                                               store_payment_method_keyboard(current["id"]).inline_keyboard]
@@ -11178,6 +11325,10 @@ def sync_app_profile(user_id: int) -> dict:
     profile["referrals"] = stats["valid"]
     profile["referral_earned"] = stats["earned"]
     profile["referral_spent"] = stats["spent"]
+    purchase_points = purchase_points_stats(user_id)
+    profile["purchase_points_balance"] = purchase_points["balance"]
+    profile["purchase_points_earned"] = purchase_points["earned"]
+    profile["purchase_points_spent"] = purchase_points["spent"]
     if plan == "free":
         # Reutiliza el mismo bucket que limita las transferencias en el bot y
         # su marca de inicio para mantener exactamente el periodo rodante de 24 h.

@@ -326,6 +326,69 @@ def test_cash_order_records_buyer_item_method_amount_and_status(monkeypatch, tmp
     assert "<code>321</code>" in notice
 
 
+def test_purchase_points_are_separate_optional_and_awarded_once_per_completed_order(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    user_id = 654321
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {str(user_id): {"balance": 77}}})
+    bot._save_json(bot.STORE_DATA_FILE, {"purchase_points_balances": {str(user_id): 3}})
+    product_id = bot.store_create_product(
+        "telegram-file-id", "guide.pdf", "Guía", 250, 30, visible_en_app=True,
+    )
+
+    full_price = bot.store_create_cash_order(user_id, product_id, "Ana", "ana")
+    assert full_price["amount_cup"] == 250
+    assert full_price["purchase_points_used"] == 0
+    assert bot.purchase_points_stats(user_id)["balance"] == 3
+    bot.store_update_order(full_price["id"], status="cancelled")
+
+    discounted = bot.store_create_cash_order(
+        user_id, product_id, "Ana", "ana", use_purchase_points=True,
+    )
+    assert discounted["original_price_cup"] == 250
+    assert discounted["discount_cup"] == 15
+    assert discounted["amount_cup"] == 235
+    assert discounted["purchase_points_used"] == 3
+    notice = bot.store_order_notice_text(discounted)
+    assert "Precio original: 250 CUP" in notice
+    assert "Puntos usados: 3" in notice
+    assert "descuento: 15 CUP" in notice
+    assert "Importe final: 235 CUP" in notice
+    assert bot.purchase_points_stats(user_id)["balance"] == 0
+    assert bot.get_user_balance(user_id) == 77
+
+    bot.store_update_order(discounted["id"], status="cancelled")
+    bot.store_update_order(discounted["id"], status="cancelled")
+    assert bot.purchase_points_stats(user_id)["balance"] == 3
+    assert bot.purchase_points_stats(user_id)["spent"] == 0
+
+    completed = bot.store_create_cash_order(user_id, product_id, "Ana", "ana")
+    bot.store_update_order(completed["id"], status="delivered")
+    bot.store_update_order(completed["id"], status="delivered")
+    assert bot.purchase_points_stats(user_id) == {"balance": 4, "earned": 1, "spent": 0}
+    assert bot.get_user_balance(user_id) == 77
+
+
+def test_purchase_points_can_cover_full_price_and_only_award_after_delivery(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    user_id = 654322
+    bot._save_json(bot.STORE_DATA_FILE, {"purchase_points_balances": {str(user_id): 50}})
+    product_id = bot.store_create_product(
+        "telegram-file-id", "guide.pdf", "Guía", 100, 0, visible_en_app=True,
+    )
+
+    order = bot.store_create_catalog_cash_order(
+        user_id, product_id, "Ana", "ana", "f" * 32, use_purchase_points=True,
+    )
+    assert order["discount_cup"] == 100
+    assert order["amount_cup"] == 0
+    assert order["status"] == "processing"
+    assert bot.purchase_points_stats(user_id)["balance"] == 0
+    assert bot.purchase_points_stats(user_id)["earned"] == 0
+
+    bot.store_update_order(order["id"], status="delivered")
+    assert bot.purchase_points_stats(user_id) == {"balance": 1, "earned": 1, "spent": 50}
+
+
 def test_premium_receipt_notification_uses_premium_review_callbacks(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
     monkeypatch.setattr(bot, "store_admin_ids", lambda: [999])
@@ -495,6 +558,7 @@ class StoreHandlerTests(unittest.IsolatedAsyncioTestCase):
             callback_message = SimpleNamespace(edit_text=AsyncMock())
             query = SimpleNamespace(
                 data=f"store:cash:{product_id}", answer=AsyncMock(), message=callback_message,
+                from_user=user,
             )
             update = SimpleNamespace(
                 callback_query=query, effective_user=user, effective_chat=chat,

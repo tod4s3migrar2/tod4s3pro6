@@ -203,6 +203,7 @@ public final class MainActivity extends ComponentActivity {
     private int cachedStoreReferrals;
     private int cachedStoreReferralEarned;
     private int cachedStoreReferralSpent;
+    private int cachedStorePurchasePoints;
     private String referralLink = "";
     private String cachedStoreToken = "";
     private int storeLoadGeneration;
@@ -282,6 +283,7 @@ public final class MainActivity extends ComponentActivity {
     private int referralCount;
     private int referralEarned;
     private int referralSpent;
+    private int purchasePoints;
     private volatile boolean appBanned;
     private boolean bannedScreenVisible;
     private volatile boolean unbannedScreenVisible;
@@ -2588,6 +2590,7 @@ public final class MainActivity extends ComponentActivity {
                 int referrals = Math.max(0, result.optInt("referrals", 0));
                 int earned = Math.max(0, result.optInt("referral_earned", 0));
                 int spent = Math.max(0, result.optInt("referral_spent", 0));
+                int purchasePointsBalance = Math.max(0, result.optInt("purchase_points_balance", 0));
                 runOnUiThread(() -> {
                     if (!current.equals(token) || requestGeneration != storeLoadGeneration) return;
                     cachedStoreCatalog = catalog == null ? new JSONArray() : catalog;
@@ -2595,11 +2598,13 @@ public final class MainActivity extends ComponentActivity {
                     cachedStoreReferrals = referrals;
                     cachedStoreReferralEarned = earned;
                     cachedStoreReferralSpent = spent;
+                    cachedStorePurchasePoints = purchasePointsBalance;
                     cachedStoreToken = current;
                     storeBalance = balance;
                     referralCount = referrals;
                     referralEarned = earned;
                     referralSpent = spent;
+                    purchasePoints = purchasePointsBalance;
                     if (currentPage == page) {
                         renderStoreCatalog(page, balanceText, balanceDetails, filters, products,
                                 cachedStoreCatalog, balance, referrals, earned, spent, current);
@@ -2631,7 +2636,9 @@ public final class MainActivity extends ComponentActivity {
                                     int balance, int referrals, int earned, int spent, String current) {
         if (currentPage != page) return;
         balanceText.setText("Saldo de referidos: " + balance);
-        balanceDetails.setText("Referidos: " + referrals + "   ·   Ganado: " + earned + "   ·   Usado: " + spent);
+        balanceDetails.setText("Referidos: " + referrals + "   ·   Ganado: " + earned + "   ·   Usado: " + spent
+                + "\nPuntos de compra: " + cachedStorePurchasePoints
+                + " · 1 punto = 2% de descuento; decides si usarlos al comprar.");
         filters.removeAllViews();
         filters.setVisibility(View.GONE);
         products.removeAllViews();
@@ -2707,6 +2714,12 @@ public final class MainActivity extends ComponentActivity {
             redeemChip.setBackground(roundRect(Color.argb(34, 255, 59, 87), 12, Color.argb(70, 255, 59, 87)));
             card.addView(redeemChip, margin(0, 7, 0, 9));
         }
+        TextView pointsHint = bodyText(cachedStorePurchasePoints > 0
+                ? "Tienes " + cachedStorePurchasePoints + " puntos de compra. Puedes elegir usarlos para rebajar el precio CUP."
+                : "Acumulas 1 punto por cada compra completada.");
+        pointsHint.setTextSize(12);
+        pointsHint.setTextColor(Color.rgb(190, 205, 220));
+        card.addView(pointsHint, margin(0, 5, 0, 2));
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         if (cup > 0) {
@@ -2812,6 +2825,44 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void createStoreCashOrder(String itemId, String session) {
+        int availablePoints = Math.max(0, cachedStorePurchasePoints);
+        if (availablePoints <= 0) {
+            submitStoreCashOrder(itemId, session, false);
+            return;
+        }
+        int originalPrice = 0;
+        if (cachedStoreCatalog != null) for (int index = 0; index < cachedStoreCatalog.length(); index++) {
+            JSONObject item = cachedStoreCatalog.optJSONObject(index);
+            if (item != null && itemId.equals(item.optString("id", ""))) {
+                originalPrice = Math.max(0, item.optInt("price_cup", 0));
+                break;
+            }
+        }
+        int pointsToUse = Math.min(50, availablePoints);
+        int discount = (int) Math.min((long) originalPrice, (originalPrice * (long) pointsToUse * 2L + 50L) / 100L);
+        if (discount <= 0) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Puntos de compra")
+                    .setMessage("Tienes " + availablePoints + " puntos, pero en este artículo no alcanzan para reducir al menos 1 CUP. Se conservarán para otra compra.")
+                    .setPositiveButton("Continuar", (dialog, which) -> submitStoreCashOrder(itemId, session, false))
+                    .setNegativeButton("Cancelar", null)
+                    .show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("¿Usar puntos de compra?")
+                .setMessage("Tienes " + availablePoints + " puntos. Cada punto reduce un 2% del precio.\n\n"
+                        + "Precio: " + originalPrice + " CUP\n"
+                        + "Rebaja estimada: " + discount + " CUP\n"
+                        + "Total estimado: " + Math.max(0, originalPrice - discount) + " CUP\n\n"
+                        + "¿Quieres aplicar tus puntos a esta compra?")
+                .setPositiveButton("Sí, usar puntos", (dialog, which) -> submitStoreCashOrder(itemId, session, true))
+                .setNegativeButton("No, pagar completo", (dialog, which) -> submitStoreCashOrder(itemId, session, false))
+                .setNeutralButton("Cancelar", null)
+                .show();
+    }
+
+    private void submitStoreCashOrder(String itemId, String session, boolean usePurchasePoints) {
         String operation = "cash:" + itemId;
         if (!storeRequestsInFlight.add(operation)) return;
         String requestId = storeOperationRequestId("cash", itemId);
@@ -2821,20 +2872,36 @@ public final class MainActivity extends ComponentActivity {
                         .put("item_id", itemId)
                         .put("name", "Usuario de Tod4S3 Sync")
                         .put("username", "")
-                        .put("request_id", requestId);
+                        .put("request_id", requestId)
+                        .put("use_purchase_points", usePurchasePoints);
                 JSONObject result = request("POST", "/api/app/store/order", body.toString(), session);
-                String orderId = result.optJSONObject("order") == null
-                        ? "" : result.optJSONObject("order").optString("id", "");
+                JSONObject order = result.optJSONObject("order");
+                String orderId = order == null ? "" : order.optString("id", "");
+                int amount = order == null ? 0 : Math.max(0, order.optInt("amount_cup", 0));
+                int discount = order == null ? 0 : Math.max(0, order.optInt("discount_cup", 0));
+                int pointsUsed = order == null ? 0 : Math.max(0, order.optInt("purchase_points_used", 0));
                 boolean notified = result.optBoolean("notified", false);
-                if (notified && prefs != null) {
+                boolean delivered = result.optBoolean("delivered", false);
+                if ((notified || delivered) && prefs != null) {
                     prefs.edit().remove(storeOperationPreferenceKey("cash", itemId)).apply();
                 }
                 runOnUiThread(() -> {
-                    Toast.makeText(this, notified
-                            ? "Pedido " + orderId + " registrado. Revisa el chat del bot para elegir el método y enviar el comprobante."
-                            : "Pedido " + orderId + " registrado; toca Pagar otra vez para reintentar el aviso del bot.",
-                            Toast.LENGTH_LONG).show();
+                    String message;
+                    if (amount == 0 && delivered) {
+                        message = "Compra cubierta con puntos y entregada. Rebaja: " + discount + " CUP (" + pointsUsed + " puntos).";
+                    } else if (amount == 0) {
+                        message = "Pedido " + orderId + " cubierto con puntos; la entrega quedó pendiente. Revisa el chat del bot.";
+                    } else if (discount > 0) {
+                        message = "Pedido " + orderId + " registrado por " + amount + " CUP. Rebaja: " + discount
+                                + " CUP usando " + pointsUsed + " puntos. Revisa el chat del bot para pagar.";
+                    } else {
+                        message = notified
+                                ? "Pedido " + orderId + " registrado por " + amount + " CUP. Revisa el chat del bot para elegir el método y enviar el comprobante."
+                                : "Pedido " + orderId + " registrado por " + amount + " CUP; toca Pagar otra vez para reintentar el aviso del bot.";
+                    }
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show();
                     refreshAccountProfile();
+                    if (viewingStorePage) showStoreStep(false);
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
@@ -8181,6 +8248,7 @@ public final class MainActivity extends ComponentActivity {
                 int newReferralCount = Math.max(0, profile.optInt("referrals", 0));
                 int newReferralEarned = Math.max(0, profile.optInt("referral_earned", 0));
                 int newReferralSpent = Math.max(0, profile.optInt("referral_spent", 0));
+                int newPurchasePoints = Math.max(0, profile.optInt("purchase_points_balance", 0));
                 String newReferralLink = profile.optString("referral_link", "").trim();
                 JSONObject quota = profile.optJSONObject("quota");
                 long newQuotaLimit = quota == null ? 0 : Math.max(0, quota.optLong("limit_bytes", 0));
@@ -8213,6 +8281,8 @@ public final class MainActivity extends ComponentActivity {
                     referralCount = newReferralCount;
                     referralEarned = newReferralEarned;
                     referralSpent = newReferralSpent;
+                    purchasePoints = newPurchasePoints;
+                    cachedStorePurchasePoints = newPurchasePoints;
                     referralLink = newReferralLink;
                     freeQuotaLimitBytes = newQuotaLimit;
                     freeQuotaUsedBytes = newQuotaUsed;

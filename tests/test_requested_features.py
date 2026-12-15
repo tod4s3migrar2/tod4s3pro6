@@ -318,7 +318,9 @@ class RequestedFeatureTests(unittest.TestCase):
         render = source.split("private void renderStoreCatalog", 1)[1].split("private void redeemStoreItem", 1)[0]
         self.assertIn('secondaryButton("Canjear")', render)
         self.assertIn("if (redeemCost > 0)", render)
-        self.assertNotIn("puntos", render.lower())
+        self.assertIn("Puntos de compra:", render)
+        self.assertIn("cachedStorePurchasePoints", render)
+        self.assertIn("Saldo de referidos:", render)
 
     def test_android_wallpaper_tracks_selected_theme_and_downloads_run_foreground(self):
         root = Path(__file__).resolve().parents[1]
