@@ -78,10 +78,11 @@ def test_mobile_catalog_only_returns_active_app_visible_product_metadata(app_ser
     assert payload["referral_spent"] == 13
     assert payload["catalog"] == [{
         "id": "visible-1", "kind": "file", "title": "Guía real",
-        "description": "Descripción publicada", "category": "vip",
+        "description": "Descripción publicada",
         "price_cup": 250, "referral_price": 40,
         "photo_available": True, "popular": True,
     }]
+    assert all("category" not in item for item in payload["catalog"])
     assert "private-file-id" not in json.dumps(payload)
     assert "private-photo-id" not in json.dumps(payload)
 

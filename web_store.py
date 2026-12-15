@@ -1210,9 +1210,6 @@ class StoreHandler(SimpleHTTPRequestHandler):
                             or item.get("visible_en_app") is not True
                             or not item.get("file_id") or not item.get("id")):
                         continue
-                    category = str(item.get("category", "otro")).strip().lower()
-                    if category not in {"premium", "vip", "otro"}:
-                        category = "otro"
                     try:
                         cup = max(0, int(item.get("price_cup", 0) or 0))
                         referral = max(0, int(item.get("referral_price", 0) or 0))
@@ -1222,7 +1219,7 @@ class StoreHandler(SimpleHTTPRequestHandler):
                         "id": str(item["id"])[:80], "kind": "file",
                         "title": str(item.get("title", "Producto"))[:80],
                         "description": str(item.get("description", ""))[:1200],
-                        "category": category, "price_cup": cup,
+                        "price_cup": cup,
                         "referral_price": referral,
                         "photo_available": bool(item.get("photo_file_id")),
                         "popular": item.get("popular") is True,

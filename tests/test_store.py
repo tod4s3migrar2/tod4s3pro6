@@ -38,11 +38,41 @@ def test_catalog_contains_only_published_files_and_plans_keep_premium_offers(mon
     assert product["referral_price"] == 40
     assert "Premium · 15 días" not in text
     assert "Guía digital" not in text
-    assert "Catálogo" in text
+    assert "Tienda" in text
+    assert "Premium" not in text
     assert "Página" not in text
     assert any("Guía digital" in label and "250 CUP" in label and "40$" in label for label in labels)
     assert not any("Premium" in label for label in labels)
     assert bot.store_get_item("premium-15")["kind"] == "premium"
+
+
+def test_store_product_description_is_optional_and_new_products_show_in_app(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    product_id = bot.store_create_product(
+        "telegram-file-id", "asset.zip", "Archivo", 99, 12,
+    )
+
+    product = bot.store_get_app_product(product_id)
+    assert product is not None
+    assert product["description"] == ""
+    assert product["visible_en_app"] is True
+    cleared = bot.store_update_product(product_id, description="   ")
+    assert cleared["description"] == ""
+
+
+def test_legacy_bot_publications_show_in_app_until_explicitly_hidden(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    legacy = {
+        "id": "legacy-1", "kind": "file", "title": "Legacy", "file_id": "file-1",
+        "filename": "legacy.zip", "active": True, "visible_en_bot": True,
+        "visible_en_app": False,
+    }
+    bot._save_json(bot.STORE_DATA_FILE, {"products": [legacy]})
+
+    assert bot.store_get_app_product("legacy-1")["visible_en_app"] is True
+    hidden = bot.store_update_product("legacy-1", visible_en_app=False)
+    assert hidden["app_visibility_configured"] is True
+    assert bot.store_get_app_product("legacy-1") is None
 
 
 def test_admin_order_histories_keep_catalog_and_premium_separate(monkeypatch, tmp_path):
@@ -272,7 +302,7 @@ def test_main_and_full_menu_replace_help_button_with_store():
     main = [button for button in _buttons(bot.main_keyboard(456))]
     full = [button for button in _buttons(bot.all_menu_keyboard())]
 
-    assert any(button.callback_data == "store:open" and "Catálogo" in button.text for button in main)
+    assert any(button.callback_data == "store:open" and "Tienda" in button.text for button in main)
     assert any(button.callback_data == "store:open" for button in full)
     assert not any(button.callback_data == "help:0" for button in main + full)
 

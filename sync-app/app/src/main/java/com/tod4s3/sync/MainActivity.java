@@ -203,7 +203,6 @@ public final class MainActivity extends ComponentActivity {
     private int cachedStoreReferrals;
     private int cachedStoreReferralEarned;
     private int cachedStoreReferralSpent;
-    private String selectedStoreCategory = "Todo";
     private String referralLink = "";
     private String cachedStoreToken = "";
     private int storeLoadGeneration;
@@ -2567,7 +2566,7 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout filters = new LinearLayout(this);
         filters.setOrientation(LinearLayout.HORIZONTAL);
         filters.setGravity(Gravity.CENTER_VERTICAL);
-        page.addView(filters, margin(0, 11, 0, 5));
+        filters.setVisibility(View.GONE);
         LinearLayout products = new LinearLayout(this);
         products.setOrientation(LinearLayout.VERTICAL);
         page.addView(products, margin(0, 6, 0, 20));
@@ -2633,58 +2632,13 @@ public final class MainActivity extends ComponentActivity {
         if (currentPage != page) return;
         balanceText.setText("Saldo de referidos: " + balance);
         balanceDetails.setText("Referidos: " + referrals + "   ·   Ganado: " + earned + "   ·   Usado: " + spent);
-        ArrayList<String> categories = new ArrayList<>();
-        categories.add("Todo");
-        if (catalog != null) {
-            boolean premiumPresent = false, vipPresent = false, otherPresent = false;
-            for (int i = 0; i < catalog.length(); i++) {
-                JSONObject item = catalog.optJSONObject(i);
-                if (item == null || !isStoreFileProduct(item) || isDataStoreCategory(item.optString("category", ""))) continue;
-                String category = item.optString("category", "").trim();
-                if ("premium".equalsIgnoreCase(category)) premiumPresent = true;
-                if ("vip".equalsIgnoreCase(category)) vipPresent = true;
-                if ("otro".equalsIgnoreCase(category)) otherPresent = true;
-            }
-            if (premiumPresent) categories.add("Premium");
-            if (vipPresent) categories.add("VIP");
-            if (otherPresent) categories.add("Otro");
-        }
-        if (!categories.contains(selectedStoreCategory)) selectedStoreCategory = "Todo";
         filters.removeAllViews();
-        HorizontalScrollView filterScroll = new HorizontalScrollView(this);
-        filterScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout filterRow = new LinearLayout(this);
-        filterRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (String category : categories) {
-            Button chip = new Button(this);
-            chip.setText(category);
-            chip.setAllCaps(false);
-            chip.setTextSize(12);
-            chip.setMinHeight(dp(38));
-            chip.setMinimumHeight(dp(38));
-            chip.setPadding(dp(15), 0, dp(15), 0);
-            boolean selected = category.equals(selectedStoreCategory);
-            chip.setTextColor(selected ? Color.WHITE : secondaryTextColor());
-            chip.setBackground(roundRect(selected ? Color.rgb(190, 35, 58) : Color.argb(35, 255, 255, 255),
-                    18, selected ? Color.rgb(242, 91, 113) : Color.argb(45, 255, 255, 255)));
-            chip.setOnClickListener(v -> {
-                selectedStoreCategory = category;
-                renderStoreCatalog(page, balanceText, balanceDetails, filters, products, catalog,
-                        balance, referrals, earned, spent, current);
-            });
-            LinearLayout.LayoutParams chipParams = new LinearLayout.LayoutParams(-2, dp(38));
-            chipParams.setMargins(0, 0, dp(8), 0);
-            filterRow.addView(chip, chipParams);
-        }
-        filterScroll.addView(filterRow);
-        filters.addView(filterScroll, new LinearLayout.LayoutParams(-1, dp(40)));
+        filters.setVisibility(View.GONE);
         products.removeAllViews();
         int shown = 0;
         if (catalog != null) for (int i = 0; i < catalog.length(); i++) {
             JSONObject item = catalog.optJSONObject(i);
             if (item == null || !isStoreFileProduct(item) || isDataStoreCategory(item.optString("category", ""))) continue;
-            String category = item.optString("category", "").trim();
-            if (!"Todo".equals(selectedStoreCategory) && !selectedStoreCategory.equalsIgnoreCase(category)) continue;
             shown++;
             products.addView(buildStoreProductCard(item, current), margin(0, 0, 0, 12));
         }
@@ -2703,7 +2657,6 @@ public final class MainActivity extends ComponentActivity {
         String id = item.optString("id", "");
         String title = item.optString("title", "");
         String description = item.optString("description", "");
-        String category = item.optString("category", "");
         int cup = Math.max(0, item.optInt("price_cup", 0));
         int redeemCost = Math.max(0, item.optInt("referral_price", 0));
         LinearLayout card = new LinearLayout(this);
@@ -2719,7 +2672,7 @@ public final class MainActivity extends ComponentActivity {
         photo.setClipToOutline(true);
         photo.setContentDescription(title.isEmpty() ? "Imagen del producto" : title);
         photo.setTag(id);
-        photo.setImageResource(storeCategoryIcon(category));
+        photo.setImageResource(R.drawable.ic_category_other);
         photo.setColorFilter(Color.rgb(241, 199, 111));
         top.addView(photo, new LinearLayout.LayoutParams(dp(70), dp(70)));
         LinearLayout headingBox = new LinearLayout(this);
@@ -2730,13 +2683,6 @@ public final class MainActivity extends ComponentActivity {
         TextView name = text(title, 16, true);
         name.setMaxLines(2);
         headingBox.addView(name);
-        if (!category.isEmpty()) {
-            TextView categoryChip = text(category, 10, true);
-            categoryChip.setTextColor(Color.rgb(193, 207, 231));
-            categoryChip.setPadding(dp(8), dp(4), dp(8), dp(4));
-            categoryChip.setBackground(roundRect(Color.argb(38, 169, 190, 228), 12, Color.argb(45, 169, 190, 228)));
-            headingBox.addView(categoryChip, margin(0, 6, 0, 0));
-        }
         if (item.optBoolean("popular", false)) {
             TextView popular = text("Popular", 10, true);
             popular.setTextColor(Color.rgb(255, 211, 107));
@@ -2798,12 +2744,6 @@ public final class MainActivity extends ComponentActivity {
         if (actions.getChildCount() > 0) card.addView(actions, margin(0, 10, 0, 0));
         if (item.optBoolean("photo_available", false) && !id.isEmpty()) loadStoreProductPhoto(photo, id, current);
         return card;
-    }
-
-    private int storeCategoryIcon(String category) {
-        if ("premium".equalsIgnoreCase(category)) return R.drawable.ic_category_premium;
-        if ("vip".equalsIgnoreCase(category)) return R.drawable.ic_category_vip;
-        return R.drawable.ic_category_other;
     }
 
     private void loadStoreProductPhoto(ImageView target, String productId, String session) {
@@ -4577,7 +4517,7 @@ public final class MainActivity extends ComponentActivity {
 
         addDrawerSectionHeader(rows, "Planes Premium");
         addDrawerRow(rows, null, "", "Planes y ofertas", "Ver opciones y precios", () -> showPlansStep(true));
-        addDrawerSectionHeader(rows, "Catálogo del administrador");
+        addDrawerSectionHeader(rows, "Tienda del administrador");
         if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Tienda", "Publicaciones del administrador", () -> showStoreStep(true));
         if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Enlace de referidos", "Copiar o compartir tu enlace", this::showReferralLink);
         addDrawerSectionHeader(rows, "Archivos y descargas");

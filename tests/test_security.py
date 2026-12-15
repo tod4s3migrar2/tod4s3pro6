@@ -110,7 +110,7 @@ class TelegramCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("👥 Referidos · saldo 0$", labels)
         self.assertIn("👑 Planes Premium", labels)
         self.assertIn("📦 Paquetes de datos", labels)
-        self.assertIn("📚 Catálogo", labels)
+        self.assertIn("📚 Tienda", labels)
         self.assertNotIn("❓ Ayuda", labels)
         self.assertIn("📒 Historial", labels)
         self.assertIn("📋 Cola", labels)
