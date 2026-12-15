@@ -46,6 +46,49 @@ def test_catalog_contains_only_published_files_and_plans_keep_premium_offers(mon
     assert bot.store_get_item("premium-15")["kind"] == "premium"
 
 
+def test_manual_premium_plan_is_listed_in_bot_store_but_not_app_catalog(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    plan_id = bot.store_create_manual_premium_offer("Plan familiar", 45, 800, 50)
+    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía digital", 250, 40)
+
+    catalog = bot.store_catalog()
+    store_callbacks = [button.callback_data for button in _buttons(bot.store_keyboard(123))]
+    plan_callbacks = [button.callback_data for button in _buttons(bot.plans_keyboard(123))]
+
+    assert [item["id"] for item in catalog] == [plan_id, product_id]
+    assert bot.store_get_item(plan_id)["kind"] == "premium"
+    assert bot.store_get_app_product(plan_id) is None
+    assert [item["id"] for item in bot.store_app_catalog()] == [product_id]
+    assert f"store:item:{plan_id}" in store_callbacks
+    assert f"store:item:{plan_id}" in plan_callbacks
+    assert any("Plan familiar" in button.text for button in _buttons(bot.store_keyboard(123)))
+    assert "Plan familiar" in bot.plans_text(123)
+
+
+def test_app_catalog_order_uses_server_identity_and_registered_todus_phone(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    monkeypatch.setattr(bot, "TODUS_USERS_FILE", str(tmp_path / "todus_users.json"))
+    product_id = bot.store_create_product(
+        "telegram-file-id", "book.pdf", "Guía", 250, 0, visible_en_app=True,
+    )
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {"321": {
+        "full_name": "Nombre del servidor", "username": "servidor",
+    }}})
+    bot._save_json(bot.TODUS_USERS_FILE, {"321": {"number": "5350911221"}})
+
+    order = bot.store_create_catalog_cash_order(
+        321, product_id, "Nombre falso del cliente", "spoofed", "a" * 32,
+    )
+    notice = bot.store_order_notice_text(order)
+
+    assert order["buyer_name"] == "Nombre del servidor"
+    assert order["username"] == "servidor"
+    assert order["buyer_phone"] == "5350911221"
+    assert "Teléfono ToDus registrado:" in notice
+    assert "5350911221" in notice
+    assert "spoofed" not in notice
+
+
 def test_store_product_description_is_optional_and_new_products_show_in_app(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
     product_id = bot.store_create_product(
@@ -359,6 +402,53 @@ class StoreHandlerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(context.user_data.get("admin_state"))
             backup.assert_called_once()
 
+    async def test_admin_can_create_manual_premium_plan_through_store_form(self):
+        admin_check = lambda user_id: user_id == 12345
+        with tempfile.TemporaryDirectory() as directory, patch.multiple(
+            bot,
+            STORE_DATA_FILE=f"{directory}/store.json",
+            USERS_DATA_FILE=f"{directory}/users.json",
+            PLAN_DATA_FILE=f"{directory}/plans.json",
+            ADMIN_AUDIT_FILE=f"{directory}/audit.json",
+            is_admin=admin_check,
+            is_owner=lambda _user_id: False,
+            ensure_membership=AsyncMock(return_value=True),
+        ), patch("bot.schedule_data_backup") as backup:
+            user = SimpleNamespace(id=12345, full_name="Admin", first_name="Admin", username="admin")
+            chat = SimpleNamespace(type="private")
+            user_message = SimpleNamespace(
+                text="", chat_id=user.id, message_id=1, reply_text=AsyncMock(),
+            )
+            update = SimpleNamespace(
+                effective_user=user, effective_chat=chat, effective_message=user_message,
+            )
+            context = SimpleNamespace(
+                user_data={}, application=SimpleNamespace(bot_data={}), bot=SimpleNamespace(),
+            )
+            callback_message = SimpleNamespace(edit_text=AsyncMock())
+            query = SimpleNamespace(
+                data="admin:store:plan_add", answer=AsyncMock(), message=callback_message,
+            )
+            await bot.button_callback(
+                SimpleNamespace(callback_query=query, effective_user=user,
+                                effective_chat=chat, effective_message=callback_message),
+                context,
+            )
+            self.assertEqual(context.user_data["admin_state"]["step"], "store_plan_title")
+
+            for value in ("Plan familiar", "45", "800", "50"):
+                user_message.text = value
+                await bot.handle_text(update, context)
+
+            offer = next(item for item in bot.store_premium_catalog() if item.get("manual"))
+            self.assertEqual(
+                (offer["title"], offer["days"], offer["price_cup"], offer["referral_price"]),
+                ("Plan familiar", 45, 800, 50),
+            )
+            self.assertIsNone(bot.store_get_app_product(offer["id"]))
+            self.assertIsNone(context.user_data.get("admin_state"))
+            backup.assert_called_once()
+
     async def test_cash_receipt_is_recorded_and_privately_notified_to_admins(self):
         with tempfile.TemporaryDirectory() as directory, patch.multiple(
             bot,
@@ -387,3 +477,39 @@ class StoreHandlerTests(unittest.IsolatedAsyncioTestCase):
             mock_bot.send_message.assert_awaited()
             mock_bot.copy_message.assert_awaited()
             message.reply_text.assert_awaited_once()
+
+    async def test_new_bot_cash_order_notifies_admin_with_registered_buyer_details(self):
+        with tempfile.TemporaryDirectory() as directory, patch.multiple(
+            bot,
+            STORE_DATA_FILE=f"{directory}/store.json",
+            USERS_DATA_FILE=f"{directory}/users.json",
+            PLAN_DATA_FILE=f"{directory}/plans.json",
+            TODUS_USERS_FILE=f"{directory}/todus_users.json",
+        ), patch("bot.notify_store_admins", new_callable=AsyncMock) as notify:
+            product_id = bot.store_create_product("tg-product", "book.pdf", "Libro", 100, 20)
+            bot.set_user_todus_number(7654321, "5350911221")
+            user = SimpleNamespace(
+                id=7654321, full_name="Cliente", first_name="Cliente", username="cliente",
+            )
+            chat = SimpleNamespace(type="private")
+            callback_message = SimpleNamespace(edit_text=AsyncMock())
+            query = SimpleNamespace(
+                data=f"store:cash:{product_id}", answer=AsyncMock(), message=callback_message,
+            )
+            update = SimpleNamespace(
+                callback_query=query, effective_user=user, effective_chat=chat,
+                effective_message=callback_message,
+            )
+            context = SimpleNamespace(
+                user_data={}, bot=SimpleNamespace(),
+                application=SimpleNamespace(bot_data={"bot_username": "tod4s3_bot"}),
+            )
+
+            await bot.button_callback(update, context)
+
+            notify.assert_awaited_once()
+            order = notify.await_args.args[1]
+            self.assertEqual(order["status"], "awaiting_method")
+            self.assertEqual(order["buyer_name"], "Cliente")
+            self.assertEqual(order["user_id"], 7654321)
+            self.assertEqual(order["buyer_phone"], "5350911221")

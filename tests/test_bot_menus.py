@@ -98,8 +98,12 @@ def test_premium_plan_screen_is_separate_from_referrals_and_data_packages(
     assert text.index(bot.sc("Plan activo")) < text.index(bot.sc("Transferido:"))
     assert bot.sc("Uso en 24 h: sin límite") in text
     assert bot.sc("0.25 GB") in text
-    for offer in ("5 días · 100 CUP", "15 días · 250 CUP", "20 días · 300 CUP", "30 días · 500 CUP"):
-        assert bot.sc(offer) in text
+    normalized_text = " ".join(text.replace("┃", " ").split())
+    for offer in (
+        "Premium · 5 días · 100 CUP", "Premium · 15 días · 250 CUP",
+        "Premium · 20 días · 300 CUP", "Premium · 30 días · 500 CUP",
+    ):
+        assert bot.sc(offer) in normalized_text
     assert "500 MB" not in text
     assert "ref_456" not in text
     callbacks = [
@@ -164,7 +168,7 @@ def test_creator_welcome_keeps_unlimited_plan_and_creator_credit(monkeypatch, tm
     assert text.endswith("\n\nTodusS3")
 
 
-def test_main_menu_groups_actions_for_mobile_without_changing_callbacks(monkeypatch, tmp_path):
+def test_main_menu_has_no_data_package_entry(monkeypatch, tmp_path):
     _use_temp_storage(monkeypatch, tmp_path)
 
     keyboard = bot.main_keyboard(123)
@@ -177,12 +181,16 @@ def test_main_menu_groups_actions_for_mobile_without_changing_callbacks(monkeypa
         ["downloads"],
         ["app:pair"],
         ["balance"],
-        ["plans", "data_packages:open"],
+        ["plans"],
         ["open_queue", "open_history"],
         ["my_quota", "top:users"],
         ["store:open", "support"],
         ["service_info"],
     ]
+    for keyboard in (bot.all_menu_keyboard(), bot.action_menu_keyboard()):
+        callbacks = [button.callback_data for row in keyboard.inline_keyboard for button in row]
+        assert not any(value == "data_packages:open" or str(value).startswith("data_package:")
+                       for value in callbacks)
 
 
 def test_main_menu_groups_premium_and_creator_controls_only_for_owner(monkeypatch, tmp_path):

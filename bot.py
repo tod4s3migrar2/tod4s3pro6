@@ -861,6 +861,24 @@ def store_premium_catalog() -> list[dict]:
                              str(days), STORE_PREMIUM_REFERRAL_DEFAULTS.get(days, 0)
                          ) or 0))})
             catalog.append(item)
+        custom = data.get("custom_premium_offers", [])
+        if isinstance(custom, list):
+            for offer in custom:
+                if not isinstance(offer, dict) or not offer.get("active", True):
+                    continue
+                try:
+                    days = int(offer.get("days", 0))
+                    price_cup = int(offer.get("price_cup", 0))
+                    referral_price = int(offer.get("referral_price", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if (not offer.get("id") or not offer.get("title") or days <= 0
+                        or price_cup <= 0 or referral_price < 0):
+                    continue
+                item = dict(offer)
+                item.update({"kind": "premium", "days": days, "price_cup": price_cup,
+                             "referral_price": referral_price, "manual": True})
+                catalog.append(item)
         return catalog
 
 
@@ -896,8 +914,9 @@ def _store_file_products(*, app: bool = False) -> list[dict]:
 
 
 def store_catalog() -> list[dict]:
-    """Active file products published in the Telegram bot (legacy defaults visible)."""
-    return _store_file_products(app=False)
+    """Bot Tienda: manually published Premium plans and active file products."""
+    manual_plans = [item for item in store_premium_catalog() if item.get("manual")]
+    return manual_plans + _store_file_products(app=False)
 
 
 def store_app_catalog() -> list[dict]:
@@ -915,7 +934,7 @@ def store_admin_catalog() -> list[dict]:
 
 def store_all_catalog() -> list[dict]:
     """Legacy purchase lookup containing Premium offers and published files."""
-    return store_premium_catalog() + store_catalog()
+    return store_premium_catalog() + _store_file_products(app=False)
 
 
 def store_get_item(item_id: str) -> dict | None:
@@ -1060,6 +1079,57 @@ def store_set_premium_referral_price(days: int, amount: int) -> None:
         _store_write(data)
 
 
+def store_manual_premium_offers() -> list[dict]:
+    with _STORE_LOCK:
+        offers = _store_read().get("custom_premium_offers", [])
+        return [dict(item) for item in offers if isinstance(item, dict) and item.get("id")]
+
+
+def store_create_manual_premium_offer(title: str, days: int, price_cup: int,
+                                      referral_price: int = 0) -> str:
+    title = str(title or "").strip()
+    try:
+        days, price_cup, referral_price = int(days), int(price_cup), int(referral_price)
+    except (TypeError, ValueError):
+        raise ValueError("invalid_manual_premium_offer")
+    if (not title or len(title) > 80 or any(ord(char) < 32 for char in title)
+            or not 1 <= days <= 3650 or not 1 <= price_cup <= 10_000_000
+            or not 0 <= referral_price <= 10_000_000):
+        raise ValueError("invalid_manual_premium_offer")
+    offer_id = "pm" + uuid.uuid4().hex[:12]
+    offer = {
+        "id": offer_id, "kind": "premium", "manual": True, "title": title,
+        "days": days, "price_cup": price_cup, "referral_price": referral_price,
+        "active": True, "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with _STORE_LOCK:
+        data = _store_read()
+        offers = data.get("custom_premium_offers", [])
+        if not isinstance(offers, list):
+            offers = []
+        offers.insert(0, offer)
+        data["custom_premium_offers"] = offers[:200]
+        _store_write(data)
+    return offer_id
+
+
+def store_delete_manual_premium_offer(offer_id: str) -> bool:
+    """Delete a manual offer without changing snapshots of previous orders."""
+    with _STORE_LOCK:
+        data = _store_read()
+        offers = data.get("custom_premium_offers", [])
+        if not isinstance(offers, list):
+            return False
+        kept = [item for item in offers if not (
+            isinstance(item, dict) and str(item.get("id")) == str(offer_id)
+        )]
+        if len(kept) == len(offers):
+            return False
+        data["custom_premium_offers"] = kept
+        _store_write(data)
+        return True
+
+
 def store_archive_product(product_id: str) -> bool:
     with _STORE_LOCK:
         data = _store_read()
@@ -1074,6 +1144,23 @@ def store_archive_product(product_id: str) -> bool:
                     return False
                 return True
     return False
+
+
+def store_registered_buyer_identity(user_id: int, fallback_name: str,
+                                    fallback_username: str | None) -> tuple[str, str]:
+    """Resolve APK buyer identity from the server's Telegram profile, not the client payload."""
+    try:
+        users = _load_json(USERS_DATA_FILE).get("users", {})
+        entry = users.get(str(int(user_id)), {}) if isinstance(users, dict) else {}
+    except Exception:
+        entry = {}
+    if not isinstance(entry, dict):
+        entry = {}
+    first_name = str(entry.get("first_name") or "").strip()
+    canonical_name = str(entry.get("full_name") or "").strip() or first_name
+    name = canonical_name or "Usuario vinculado"
+    username = str(entry.get("username") or "").strip().lstrip("@")[:64]
+    return name[:80], username
 
 
 def store_create_cash_order(user_id: int, item_id: str, name: str, username: str | None, *,
@@ -1103,6 +1190,7 @@ def store_create_cash_order(user_id: int, item_id: str, name: str, username: str
             "id": uuid.uuid4().hex[:12], "user_id": int(user_id),
             "buyer_name": str(name or "Usuario")[:80],
             "username": str(username or "").lstrip("@")[:64],
+            "buyer_phone": get_user_todus_number(user_id),
             "item_id": str(item_id), "item": item, "method": "",
             "amount_cup": gross, "amount_referral": 0,
             "commission_rate": 0.05 if item.get("kind") == "file" else 0,
@@ -1125,6 +1213,7 @@ def store_create_catalog_cash_order(user_id: int, item_id: str, name: str,
     """App-only order adapter; Premium purchases belong to the plans flow."""
     if not store_get_app_product(item_id):
         return None
+    name, username = store_registered_buyer_identity(user_id, name, username)
     order = store_create_cash_order(
         user_id, item_id, name, username, item_lookup=store_get_app_product,
         request_id=request_id,
@@ -1248,6 +1337,7 @@ def store_redeem_with_balance(user_id: int, item_id: str, name: str,
                 "id": uuid.uuid4().hex[:12], "user_id": int(user_id),
                 "buyer_name": str(name or "Usuario")[:80],
                 "username": str(username or "").lstrip("@")[:64],
+                "buyer_phone": get_user_todus_number(user_id),
                 "item_id": str(item_id), "item": item, "method": "saldo de referidos",
                 "amount_cup": 0, "amount_referral": price, "balance_after": balance - price,
                 "status": "processing", "created_at": datetime.now(timezone.utc).isoformat(),
@@ -1279,6 +1369,7 @@ def store_redeem_catalog_with_balance(user_id: int, item_id: str, name: str,
     """App-only redemption adapter that rejects Premium plan IDs."""
     if not store_get_app_product(item_id):
         return False, "missing", None, get_user_balance(user_id)
+    name, username = store_registered_buyer_identity(user_id, name, username)
     return store_redeem_with_balance(
         user_id, item_id, name, username, item_lookup=store_get_app_product,
         request_id=request_id,
@@ -2287,21 +2378,20 @@ async def cloud_expiration_monitor(application: Application) -> None:
 
 
 async def todus_message_cleanup_monitor(application: Application) -> None:
-    """Limpia cada hora solo mensajes ToDus enviados y registrados por el bot."""
+    """Cada 12 h limpia solo entregas ToDus antiguas solicitadas por la APK."""
     while True:
         try:
-            await asyncio.sleep(60 * 60)
-            if not (TODUS_BOT_PHONE and TODUS_BOT_PASSWORD):
-                continue
-            total, deleted, failed = await asyncio.to_thread(cleanup_todus_sent_messages)
-            if total:
-                log.info("Limpieza automática ToDus: registrados=%d eliminados=%d fallos=%d", total, deleted, failed)
-                if deleted:
-                    schedule_data_backup(application, "limpieza automática de mensajes ToDus")
+            if TODUS_BOT_PHONE and TODUS_BOT_PASSWORD:
+                checked, deleted, skipped, failed = await cleanup_expired_app_todus_deliveries(application)
+                log.info(
+                    "Limpieza APK ToDus (12 h): revisadas=%d entregas eliminadas=%d omitidas=%d fallidas=%d",
+                    checked, deleted, skipped, failed,
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.warning("Monitor de limpieza ToDus: %s", type(exc).__name__)
+            log.warning("Monitor de limpieza APK ToDus: %s", type(exc).__name__, exc_info=True)
+        await asyncio.sleep(12 * 60 * 60)
 
 
 def clear_all_task_history() -> int:
@@ -2875,11 +2965,10 @@ def delete_task_history_by_task_id(user_id: int, task_id: str) -> bool:
 def quota_exhausted_text(user_id: int | None = None) -> str:
     remaining = get_remaining_quota(user_id) if user_id is not None else 0
     lines = [
-        "🚫 Se agotó tu paquete de datos.",
+        "🚫 Se agotó tu cuota de datos.",
         "",
         f"Disponible: {data_quota_label(remaining)}",
-        "Compra otro paquete con tu saldo",
-        "de referidos para seguir transfiriendo.",
+        "Revisa tu cuota o consulta los planes Premium.",
     ]
     box = card("⚠️ cuota agotada", lines)
     return f"{box}\n\n{BOT_FOOTER}"
@@ -2887,8 +2976,8 @@ def quota_exhausted_text(user_id: int | None = None) -> str:
 
 def quota_exhausted_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [btn("💳 comprar paquete", callback_data="data_packages:open"),
-         btn("📊 mi cuota", callback_data="my_quota")],
+        [btn("📊 mi cuota", callback_data="my_quota"),
+         btn("👑 planes Premium", callback_data="plans")],
         [btn("🏠 inicio", callback_data="home")],
     ])
 
@@ -2927,11 +3016,11 @@ def quota_lines(user_id: int) -> list[str]:
     width = 12
     filled = round(width * percent / 100)
     bar = "▓" * filled + "░" * (width - filled)
-    plan_label = "Gratis + paquetes de datos" if plan["rank"] == 0 else f"{plan['badge']} {plan['display']} + datos prepagados"
+    plan_label = "Gratis" if plan["rank"] == 0 else f"{plan['badge']} {plan['display']}"
     period_line = (
         "♻️ Plan Gratis: 600 MB se renuevan cada 24 h."
         if plan["rank"] == 0
-        else "♾️ Los paquetes no vencen; se consumen al transferir."
+        else "♾️ Descargas sin límite durante la vigencia del plan."
     )
     lines = [
         f"🏷 Plan: {plan_label}",
@@ -3502,8 +3591,7 @@ def main_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
             f"👥 Referidos · saldo {get_user_balance(user_id) if user_id is not None else 0}$",
             callback_data="balance", style="primary",
         )],
-        [InlineKeyboardButton("👑 Planes Premium", callback_data="plans", style="primary"),
-         InlineKeyboardButton("📦 Paquetes de datos", callback_data="data_packages:open", style="primary")],
+        [InlineKeyboardButton("👑 Planes Premium", callback_data="plans", style="primary")],
         [InlineKeyboardButton("📋 Cola", callback_data="open_queue", style="primary"),
          InlineKeyboardButton("📒 Historial", callback_data="open_history", style="primary")],
         [InlineKeyboardButton("📊 Mi cuota", callback_data="my_quota", style="primary"),
@@ -3531,8 +3619,7 @@ def all_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [btn("📥 descargas", callback_data="downloads"),
          btn("👥 referidos", callback_data="balance")],
-        [btn("👑 planes Premium", callback_data="plans"),
-         btn("📦 paquetes de datos", callback_data="data_packages:open")],
+        [btn("👑 planes Premium", callback_data="plans")],
         [btn("📊 mi cuota", callback_data="my_quota"),
          btn("📜 historial", callback_data="open_history")],
         [btn("📚 tienda", callback_data="store:open"), btn("💬 soporte", callback_data="support")],
@@ -3546,8 +3633,7 @@ def action_menu_keyboard() -> InlineKeyboardMarkup:
          btn("📜 historial", callback_data="open_history")],
         [btn("📊 mi cuota", callback_data="my_quota"),
          btn("🏆 top", callback_data="top:users")],
-        [btn("👥 referidos", callback_data="balance"),
-         btn("📦 paquetes de datos", callback_data="data_packages:open")],
+        [btn("👥 referidos", callback_data="balance")],
         [btn("👑 planes Premium", callback_data="plans")],
         [btn("🏠 inicio", callback_data="home")],
     ])
@@ -3598,6 +3684,12 @@ def referrals_keyboard(user_id: int, bot_username: str | None = None) -> InlineK
     ])
 
 
+def premium_offer_display_title(item: dict) -> str:
+    title = str(item.get("title") or "Premium").strip()
+    duration = f"{int(item.get('days', 0) or 0)} días"
+    return title if duration.casefold() in title.casefold() else f"{title} · {duration}"
+
+
 def plans_text(user_id: int, bot_username: str | None = None) -> str:
     """Dedicated Premium plans page, separate from referrals and published products."""
     lines = [*_active_plan_summary_lines(user_id), "", "Planes Premium disponibles:"]
@@ -3605,7 +3697,8 @@ def plans_text(user_id: int, bot_username: str | None = None) -> str:
         lines += ["Tu cuenta Creador ya mantiene acceso ilimitado y no necesita comprar Premium."]
     else:
         lines += [
-            *[f"• {item['days']} días · {item['price_cup']} CUP" for item in store_premium_catalog()],
+            *[f"• {premium_offer_display_title(item)} · {item['price_cup']} CUP"
+              for item in store_premium_catalog()],
             "",
             "Premium incluye descargas sin límite y acceso a AiTod4S3.",
             "Selecciona una duración para ver sus opciones de compra.",
@@ -3619,7 +3712,7 @@ def plans_keyboard(user_id: int, bot_username: str | None = None) -> InlineKeybo
     rows = []
     if not is_owner(user_id):
         for item in store_premium_catalog():
-            label = f"👑 Premium {item['days']} días · {item['price_cup']} CUP"
+            label = f"👑 {premium_offer_display_title(item)} · {item['price_cup']} CUP"
             if item.get("referral_price"):
                 label += f" · {item['referral_price']}$ con referidos"
             rows.append([btn(label, callback_data=f"store:item:{item['id']}")])
@@ -3629,7 +3722,7 @@ def plans_keyboard(user_id: int, bot_username: str | None = None) -> InlineKeybo
 
 def data_packages_text(user_id: int) -> str:
     if is_owner(user_id):
-        lines = [*_active_plan_summary_lines(user_id), "", "Tu plan Creador no necesita paquetes de datos."]
+        lines = [*_active_plan_summary_lines(user_id), "", "Tu plan Creador mantiene acceso ilimitado."]
     else:
         lines = [
             f"Saldo disponible: {get_user_balance(user_id)}$",
@@ -3685,9 +3778,9 @@ def data_package_confirmation_keyboard(package_key: str) -> InlineKeyboardMarkup
 
 
 def store_text(page: int = 0) -> str:
-    """Encabezado de la Tienda, separado de la sección de planes."""
+    """Encabezado de la Tienda del bot; la APK conserva un catálogo solo de archivos."""
     return card("📚 tienda", [
-        "Archivos y artículos publicados por el administrador.",
+        "Planes manuales y archivos publicados por el administrador.",
         "Selecciona una publicación para ver las opciones de compra o canje.",
     ])
 
@@ -3700,7 +3793,8 @@ def store_keyboard(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
     selected = items[page * per_page:(page + 1) * per_page]
     rows = []
     for item in selected:
-        title = str(item.get("title", "Producto"))[:28]
+        title = (premium_offer_display_title(item) if item.get("kind") == "premium"
+                 else str(item.get("title", "Producto")))[:28]
         cash = int(item.get("price_cup", 0) or 0)
         referral = int(item.get("referral_price", 0) or 0)
         price_label = f"{cash} CUP" if cash else "ver opciones"
@@ -3760,10 +3854,24 @@ def store_payment_method_keyboard(order_id: str) -> InlineKeyboardMarkup:
 def store_admin_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [btn("📤 publicar en la Tienda", callback_data="admin:store:add")],
+        [btn("👑 añadir plan manual", callback_data="admin:store:plan_add")],
+        [btn("🗂️ administrar planes manuales", callback_data="admin:store:plans")],
         [btn("🗃️ administrar publicaciones", callback_data="admin:store:products")],
         [btn("🧾 pedidos recientes de la Tienda", callback_data="admin:store:orders")],
         [btn("⬅️ panel admin", callback_data="admin:back")],
     ])
+
+
+def store_admin_manual_plans_keyboard() -> InlineKeyboardMarkup:
+    plans = store_manual_premium_offers()[:30]
+    rows = [[btn(
+        f"👑 {str(item.get('title', 'Plan'))[:24]} · {int(item.get('days', 0))} días",
+        callback_data=f"admin:store:plan_delete:{item['id']}",
+    )] for item in plans]
+    if not rows:
+        rows.append([btn("➕ añadir plan manual", callback_data="admin:store:plan_add")])
+    rows.append([btn("⬅️ gestión de la Tienda", callback_data="admin:store")])
+    return InlineKeyboardMarkup(rows)
 
 
 def store_admin_products_keyboard() -> InlineKeyboardMarkup:
@@ -3900,10 +4008,18 @@ def store_order_notice_text(order: dict, title: str | None = None) -> str:
         title = "👑 solicitud de plan Premium" if is_premium else "🛍️ pedido de la Tienda"
     name = html.escape(str(order.get("buyer_name", "Usuario"))[:80], quote=False)
     username = str(order.get("username") or "").strip()
+    try:
+        buyer_id = int(order.get("user_id", 0) or 0)
+    except (TypeError, ValueError):
+        buyer_id = 0
+    phone = _normalize_todus_number(order.get("buyer_phone") or
+                                    (get_user_todus_number(buyer_id) if buyer_id > 0 else ""))
     lines = [
         f"Pedido: {{mono:{order.get('id', '?')}}}",
         f"Comprador: {name}" + (f" (@{html.escape(username, quote=False)})" if username else ""),
-        f"ID Telegram: {{mono:{order.get('user_id', '?')}}}",
+        f"ID Telegram: {{mono:{buyer_id if buyer_id > 0 else '?'}}}",
+        (f"Teléfono ToDus registrado: {{mono:{phone}}}" if re.fullmatch(r"53\d{8}", phone)
+         else "Teléfono ToDus registrado: no informado"),
         f"{'Plan' if is_premium else 'Artículo'}: {html.escape(str(item.get('title', 'Producto'))[:80], quote=False)}",
         f"Método: {html.escape(str(order.get('method') or 'pendiente'), quote=False)}",
     ]
@@ -4225,11 +4341,9 @@ def admin_panel_text() -> str:
         "",
         "🎁 Registro: 600 MB gratis y 5$.",
         "👥 Referido válido: +5$.",
-        "500 MB: 5$ · 1 GB: 10$ · 2 GB: 20$",
-        "3 GB: 30$ · 5 GB: 50$ · 20 GB: 200$",
-        "Los datos se compran con saldo; no vencen.",
-        "Los roles VIP siguientes son manuales",
-        "y no sustituyen los paquetes de datos.",
+        "La compra de paquetes de datos está desactivada.",
+        "El saldo de referidos queda registrado para consultas.",
+        "Los planes Premium manuales se gestionan en Tienda.",
         "",
         "Selecciona el plan comprado (saldo móvil):",
     ]
@@ -4466,7 +4580,7 @@ HELP_PAGES = [
         "También puedes reenviar",
         "archivos, videos y documentos.",
     ]),
-    ("🌐 Planes y paquetes · 6/6", [
+    ("🌐 Planes y Tienda · 6/6", [
         "Los planes Premium son opcionales.",
         "",
         "1️⃣ Abre la web de planes.",
@@ -4477,8 +4591,8 @@ HELP_PAGES = [
         "",
         "El admin activa el plan tras",
         "verificar el pago.",
-        "Compra paquetes con tu saldo",
-        "desde la sección Paquetes de datos.",
+        "Consulta tu cuota con el botón",
+        "Mi cuota del menú principal.",
     ]),
 ]
 
@@ -4798,8 +4912,13 @@ def _delete_todus_message_with_retry(client, target: str, message_id: str,
         return False, client
 
 
-def delete_todus_messages_for_delivery(user_id: int, task_id: str) -> tuple[int, int, bool]:
-    """Delete registered ToDus messages for one authenticated owner's delivery."""
+def delete_todus_messages_for_delivery(user_id: int, task_id: str, *,
+                                      forget_on_success: bool = True) -> tuple[int, int, bool]:
+    """Delete one owner's ToDus messages; retain references on partial failure.
+
+    Larger metadata transactions can defer removing the registry rows until
+    after their local commit.
+    """
     with _todus_cleanup_lock:
         with _todus_sent_messages_lock:
             data = _load_json(TODUS_SENT_MESSAGES_FILE)
@@ -4836,7 +4955,7 @@ def delete_todus_messages_for_delivery(user_id: int, task_id: str) -> tuple[int,
                 deleted += 1
             else:
                 failed += 1
-        if deleted_ids:
+        if deleted_ids and failed == 0 and deleted == len(selected) and forget_on_success:
             with _todus_sent_messages_lock:
                 current_data = _load_json(TODUS_SENT_MESSAGES_FILE)
                 current = current_data.get("messages", []) if isinstance(current_data, dict) else []
@@ -4859,6 +4978,213 @@ def delete_todus_messages_for_delivery(user_id: int, task_id: str) -> tuple[int,
                     remaining.append(item)
                 _save_json(TODUS_SENT_MESSAGES_FILE, {"messages": remaining})
         return len(selected), deleted, failed == 0 and deleted == len(selected)
+
+
+APP_TODUS_DELIVERY_RETENTION_SECONDS = 12 * 60 * 60
+
+
+def _cleanup_timestamp(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        numeric = float(text)
+        return numeric if numeric > 0 else None
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _app_delivery_message_snapshot(user_id: int, task_id: str,
+                                   cutoff_epoch: float) -> list[dict] | None:
+    """Return exact valid message rows, or None when association is incomplete/ambiguous."""
+    with _todus_sent_messages_lock:
+        data = _load_json(TODUS_SENT_MESSAGES_FILE)
+        entries = data.get("messages", []) if isinstance(data, dict) else []
+    if not isinstance(entries, list):
+        return None
+    selected: list[dict] = []
+    seen_keys: set[tuple[str, str]] = set()
+    all_keys: dict[tuple[str, str], int] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        target = _normalize_todus_number(item.get("target", ""))
+        message_id = str(item.get("message_id", "")).strip()
+        if target and message_id:
+            key = (target, message_id)
+            all_keys[key] = all_keys.get(key, 0) + 1
+        if str(item.get("task_id", "")) != str(task_id):
+            continue
+        try:
+            record_user = int(item.get("user_id", 0) or 0)
+        except (TypeError, ValueError):
+            return None
+        if record_user != int(user_id):
+            continue
+        sent_at = _cleanup_timestamp(item.get("sent_at"))
+        if (not re.fullmatch(r"53\d{8}", target) or not message_id
+                or sent_at is None or sent_at > cutoff_epoch):
+            return None
+        key = (target, message_id)
+        if key in seen_keys:
+            return None
+        seen_keys.add(key)
+        selected.append(dict(item))
+    if not selected or any(all_keys.get(key, 0) != 1 for key in seen_keys):
+        return None
+    return selected
+
+
+def _forget_app_delivery_messages(user_id: int, task_id: str,
+                                  expected: list[dict]) -> bool:
+    """Forget IDs only if the registry still contains the exact committed snapshot."""
+    with _todus_sent_messages_lock:
+        data = _load_json(TODUS_SENT_MESSAGES_FILE)
+        entries = data.get("messages", []) if isinstance(data, dict) else []
+        if not isinstance(entries, list):
+            return False
+        current = []
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            try:
+                record_user = int(item.get("user_id", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if record_user == int(user_id) and str(item.get("task_id", "")) == str(task_id):
+                current.append(dict(item))
+        if current != expected:
+            return False
+        _save_json(TODUS_SENT_MESSAGES_FILE, {"messages": [
+            item for item in entries if not (
+                isinstance(item, dict)
+                and str(item.get("task_id", "")) == str(task_id)
+                and str(item.get("user_id", "")) == str(int(user_id))
+            )
+        ]})
+        return True
+
+
+async def cleanup_expired_app_todus_deliveries(application: Application, *,
+                                               now_epoch: float | None = None
+                                               ) -> tuple[int, int, int, int]:
+    """Delete APK ToDus deliveries older than 12 h; leave ambiguous records untouched."""
+    now_epoch = float(now_epoch if now_epoch is not None else time.time())
+    cutoff_epoch = now_epoch - APP_TODUS_DELIVERY_RETENTION_SECONDS
+    snapshot = sync_api.all_deliveries_snapshot()
+    deleted_deliveries = skipped = failed = checked = 0
+    manager: FairTaskQueue | None = application.bot_data.get("task_queue")
+    for user_key, rows in snapshot.items():
+        try:
+            user_id = int(user_key)
+        except (TypeError, ValueError):
+            continue
+        if user_id <= 0 or not isinstance(rows, list):
+            continue
+        task_counts: dict[str, int] = {}
+        for item in rows:
+            if isinstance(item, dict) and isinstance(item.get("task_id"), str):
+                key = item["task_id"]
+                task_counts[key] = task_counts.get(key, 0) + 1
+        for row in rows:
+            if not isinstance(row, dict) or row.get("kind") not in {"app_download", "app_update"}:
+                continue
+            checked += 1
+            task_id = row.get("task_id")
+            parts = row.get("parts")
+            created_at = _cleanup_timestamp(row.get("created_at"))
+            if (row.get("source") != "tod4s3_bot"
+                    or row.get("storage_backend") != "todus_native"
+                    or row.get("remote_delete_supported") is not True
+                    or not isinstance(task_id, str) or not task_id.strip()
+                    or task_counts.get(task_id) != 1
+                    or not isinstance(parts, list) or not parts
+                    or any(not isinstance(part, str) or not part.startswith("https://") for part in parts)
+                    or len(set(parts)) != len(parts)
+                    or created_at is None or created_at > cutoff_epoch):
+                skipped += 1
+                continue
+
+            messages = _app_delivery_message_snapshot(user_id, task_id, cutoff_epoch)
+            if messages is None or len(messages) != len(parts):
+                skipped += 1
+                continue
+            history_snapshot = all_task_history()
+            history_rows = history_snapshot.get(str(user_id), [])
+            if not isinstance(history_rows, list):
+                history_rows = []
+            matching_history = [entry for entry in history_rows
+                                if isinstance(entry, dict) and entry.get("task_id") == task_id]
+            if len(matching_history) > 1:
+                skipped += 1
+                continue
+            if manager is not None:
+                async with manager.lock:
+                    related_jobs = [job for job in manager.jobs.values()
+                                    if job.user_id == user_id and job.task_id == task_id]
+                    if any(job.state != "done" or job.submission_source != "android_app"
+                           for job in related_jobs):
+                        skipped += 1
+                        continue
+
+            selected, deleted, ok = await asyncio.to_thread(
+                delete_todus_messages_for_delivery,
+                user_id, task_id, forget_on_success=False,
+            )
+            if not ok or selected != len(parts) or deleted != len(parts):
+                failed += 1
+                log.warning("Limpieza APK omitida tras fallo remoto user=%s task=%s deleted=%d/%d",
+                            user_id, task_id, deleted, len(parts))
+                continue
+
+            committed = False
+            with _HISTORY_LOCK, sync_api._LOCK:
+                current_history = _load_json(HISTORY_DATA_FILE)
+                current_rows = current_history.get(str(user_id), [])
+                if not isinstance(current_rows, list):
+                    current_rows = []
+                current_matching = [entry for entry in current_rows
+                                    if isinstance(entry, dict) and entry.get("task_id") == task_id]
+                if (current_matching == matching_history
+                        and sync_api.delivery_for_user(user_id, task_id) == row):
+                    history_backup = copy.deepcopy(current_history)
+                    if matching_history:
+                        remaining = [entry for entry in current_rows
+                                     if not (isinstance(entry, dict) and entry.get("task_id") == task_id)]
+                        if remaining:
+                            current_history[str(user_id)] = remaining
+                        else:
+                            current_history.pop(str(user_id), None)
+                        _save_json(HISTORY_DATA_FILE, current_history)
+                    if sync_api.remove_delivery_for_user(user_id, task_id, row):
+                        committed = True
+                    elif matching_history:
+                        _save_json(HISTORY_DATA_FILE, history_backup)
+
+            if not committed:
+                failed += 1
+                log.warning("La entrega remota se borró pero su registro cambió; se conserva para revisión user=%s task=%s",
+                            user_id, task_id)
+                continue
+            if not _forget_app_delivery_messages(user_id, task_id, messages):
+                log.warning("No se pudo retirar el registro local de IDs ya borrados user=%s task=%s",
+                            user_id, task_id)
+            deleted_deliveries += 1
+
+    if deleted_deliveries:
+        schedule_data_backup(application, "limpieza automática de entregas APK ToDus")
+    return checked, deleted_deliveries, skipped, failed
 
 
 def delete_todus_messages_for_user(user_id: int) -> tuple[int, int, bool]:
@@ -5461,6 +5787,8 @@ async def process_task(job: TransferTask, application: Application) -> None:
                     size,
                     delivered_parts,
                     remote_delete_supported=len(registered_messages) == len(delivered_parts),
+                    kind=("app_download" if job.submission_source == "android_app"
+                          else "bot_delivery"),
                 )
             except Exception as e:
                 log.warning("No se pudo publicar la entrega para Tod4S3 Sync: %s", type(e).__name__)
@@ -7185,9 +7513,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 *payment_details_lines(),
             ]),
             reply_markup=InlineKeyboardMarkup(
-                payment_details_keyboard() + store_payment_method_keyboard(order["id"]).inline_keyboard
+                payment_details_keyboard() + [list(row) for row in
+                                              store_payment_method_keyboard(order["id"]).inline_keyboard]
             ),
         )
+        await notify_store_admins(context.bot, order)
         return
     if query.data.startswith("store:method:"):
         parts = query.data.split(":", 3)
@@ -7262,6 +7592,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             btn("👑 volver a Planes" if is_premium else "🛍️ volver a la Tienda",
                 callback_data="plans" if is_premium else "store:open")
         ]]))
+        await notify_store_admins(context.bot, order)
         success, message = await deliver_store_order(context.bot, order)
         if success:
             schedule_data_backup(context.application, "canje en tienda")
@@ -7276,57 +7607,26 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=referrals_keyboard(user.id, context.application.bot_data.get("bot_username")),
         )
         return
-    if query.data == "data_packages:open":
-        await query.answer()
-        await edit_query_message_text(query.message, data_packages_text(user.id),
-                                      reply_markup=data_packages_keyboard(user.id))
+    if query.data == "data_packages:open" or query.data.startswith("data_package:"):
+        await query.answer(sc("La compra de paquetes de datos ya no está disponible."), show_alert=True)
+        await edit_query_message_text(
+            query.message,
+            card("📊 cuota de datos", [
+                "La compra de paquetes de datos ya no está disponible.",
+                "Consulta tu cuota o revisa los planes Premium desde el menú.",
+            ]),
+            reply_markup=InlineKeyboardMarkup([
+                [btn("📊 mi cuota", callback_data="my_quota"),
+                 btn("👑 planes Premium", callback_data="plans")],
+                [btn("🏠 inicio", callback_data="home")],
+            ]),
+        )
         return
     if query.data == "plans" or query.data.startswith(("plans:buy", "plans:cash", "plans:confirm:", "plans:purchase:", "plans:unavailable:")):
         await query.answer()
         await edit_query_message_text(query.message,
             plans_text(user.id, context.application.bot_data.get("bot_username")),
             reply_markup=plans_keyboard(user.id, context.application.bot_data.get("bot_username")),
-        )
-        return
-    if query.data.startswith("data_package:select:"):
-        package_key = query.data.rsplit(":", 1)[-1]
-        if package_key not in DATA_PACKAGES or is_owner(user.id):
-            await query.answer(sc("Paquete no disponible"), show_alert=True)
-            return
-        await query.answer()
-        await edit_query_message_text(query.message,
-            data_package_confirmation_text(user.id, package_key),
-            reply_markup=data_package_confirmation_keyboard(package_key),
-        )
-        return
-    if query.data.startswith("data_package:confirm:"):
-        package_key = query.data.rsplit(":", 1)[-1]
-        if package_key not in DATA_PACKAGES or is_owner(user.id):
-            await query.answer(sc("Paquete no disponible"), show_alert=True)
-            return
-        ok, reason, new_balance, new_quota = purchase_data_package(user.id, package_key)
-        if not ok:
-            if reason == "insufficient":
-                await query.answer(sc("Saldo insuficiente"), show_alert=True)
-            else:
-                await query.answer(sc("No se pudo completar la compra"), show_alert=True)
-            await edit_query_message_text(query.message,
-                data_packages_text(user.id),
-                reply_markup=data_packages_keyboard(user.id),
-            )
-            return
-        await query.answer(sc("Paquete comprado"))
-        schedule_data_backup(context.application, "paquete de datos comprado")
-        package = DATA_PACKAGES[package_key]
-        await edit_query_message_text(query.message,
-            card("✅ compra completa", [
-                f"Paquete: {package['name']}",
-                f"Descontado: {package['price']}$",
-                f"Saldo actual: {new_balance}$",
-                f"Datos disponibles: {data_quota_label(new_quota)}",
-                "No vence por tiempo; se gasta al transferir.",
-            ]) + f"\n\n{BOT_FOOTER}",
-            reply_markup=data_packages_keyboard(user.id),
         )
         return
     if not is_owner(user.id) and not await user_has_required_memberships(context.bot, user.id):
@@ -7596,12 +7896,80 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await edit_query_message_text(
                 query.message,
                 card("🛍️ gestión de la Tienda", [
-                    "Publica archivos y artículos",
-                    "con precio en CUP y/o saldo.",
-                    "Las ofertas Premium se administran aparte.",
+                    "Publica archivos o crea planes Premium manuales",
+                    "con duración y precios propios.",
+                    "Los planes se activan al aprobar el pago.",
+                    "Los planes no se publican en la Tienda de la APK.",
                     "Los pagos en CUP requieren comprobante.",
                 ]),
                 reply_markup=store_admin_keyboard(),
+            )
+            return
+
+        if query.data == "admin:store:plan_add":
+            context.user_data["admin_state"] = {"step": "store_plan_title"}
+            await query.answer()
+            await edit_query_message_text(
+                query.message,
+                card("👑 añadir plan manual", [
+                    "Escribe el nombre que verán los usuarios.",
+                    "Después indicarás duración, precio CUP y precio opcional con referidos.",
+                    "El plan se activará automáticamente cuando un administrador apruebe el pago.",
+                ]),
+                reply_markup=InlineKeyboardMarkup([[btn("❌ cancelar", callback_data="admin:store")]]),
+            )
+            return
+
+        if query.data == "admin:store:plans":
+            plans = store_manual_premium_offers()
+            lines = [f"Planes manuales guardados: {len(plans)}.",
+                     "Pulsa un plan para retirarlo; los pedidos anteriores se conservan."]
+            if plans:
+                lines += ["", *[
+                    f"• {premium_offer_display_title(item)} · {int(item.get('price_cup', 0))} CUP · "
+                    f"{int(item.get('referral_price', 0))}$ con referidos"
+                    for item in plans[:30]
+                ]]
+            await query.answer()
+            await edit_query_message_text(
+                query.message, card("🗂️ planes manuales", lines),
+                reply_markup=store_admin_manual_plans_keyboard(),
+            )
+            return
+
+        if query.data.startswith("admin:store:plan_delete:"):
+            offer_id = query.data.rsplit(":", 1)[-1]
+            offer = next((item for item in store_manual_premium_offers()
+                          if str(item.get("id")) == offer_id), None)
+            if not offer:
+                await query.answer(sc("El plan ya no está disponible."), show_alert=True)
+                return
+            await query.answer()
+            await edit_query_message_text(
+                query.message,
+                card("⚠️ retirar plan manual", [
+                    f"{premium_offer_display_title(offer)} · {int(offer.get('price_cup', 0))} CUP",
+                    "Dejará de mostrarse en el bot; los pedidos ya creados se conservan.",
+                ]),
+                reply_markup=InlineKeyboardMarkup([
+                    [btn("🗑️ confirmar retiro", callback_data=f"admin:store:plan_delete_confirm:{offer_id}")],
+                    [btn("⬅️ volver a planes", callback_data="admin:store:plans")],
+                ]),
+            )
+            return
+
+        if query.data.startswith("admin:store:plan_delete_confirm:"):
+            offer_id = query.data.rsplit(":", 1)[-1]
+            removed = store_delete_manual_premium_offer(offer_id)
+            if removed:
+                schedule_data_backup(context.application, "plan manual de tienda retirado")
+            await query.answer(sc("Plan retirado") if removed else sc("El plan ya no está disponible."),
+                               show_alert=not removed)
+            await edit_query_message_text(
+                query.message, card("🗂️ planes manuales", [
+                    "Plan retirado. Los pedidos previos se conservan."
+                    if removed else "No se modificaron los planes."
+                ]), reply_markup=store_admin_manual_plans_keyboard(),
             )
             return
 
@@ -9261,6 +9629,75 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if admin_state and is_admin(user.id):
         step = admin_state.get("step")
 
+        if step == "store_plan_title":
+            title = text.strip()
+            if not title or len(title) > 80 or any(ord(char) < 32 for char in title):
+                await message.reply_text(sc("El nombre debe tener entre 1 y 80 caracteres."))
+                return
+            admin_state.update({"title": title, "step": "store_plan_days"})
+            context.user_data["admin_state"] = admin_state
+            await message.reply_text(sc("Escribe la duración del plan en días (1–3650)."))
+            return
+
+        if step == "store_plan_days":
+            try:
+                days = int(text.strip())
+                if not 1 <= days <= 3650:
+                    raise ValueError
+            except ValueError:
+                await message.reply_text(sc("Envía un número entero de días entre 1 y 3650."))
+                return
+            admin_state.update({"days": days, "step": "store_plan_price_cup"})
+            context.user_data["admin_state"] = admin_state
+            await message.reply_text(sc("Escribe el precio del plan en CUP (1–10000000)."))
+            return
+
+        if step == "store_plan_price_cup":
+            try:
+                price_cup = int(text.strip())
+                if not 1 <= price_cup <= 10_000_000:
+                    raise ValueError
+            except ValueError:
+                await message.reply_text(sc("Envía un importe entero entre 1 y 10000000 CUP."))
+                return
+            admin_state.update({"price_cup": price_cup, "step": "store_plan_referral_price"})
+            context.user_data["admin_state"] = admin_state
+            await message.reply_text(sc("Escribe el precio en saldo de referidos; envía 0 para desactivarlo."))
+            return
+
+        if step == "store_plan_referral_price":
+            try:
+                referral_price = int(text.strip())
+                if not 0 <= referral_price <= 10_000_000:
+                    raise ValueError
+                offer_id = store_create_manual_premium_offer(
+                    admin_state.get("title", ""), admin_state.get("days", 0),
+                    admin_state.get("price_cup", 0), referral_price,
+                )
+            except ValueError:
+                await message.reply_text(sc("Envía un importe entero entre 0 y 10000000 de saldo."))
+                return
+            except OSError:
+                log.exception("No se pudo guardar un plan manual de la Tienda")
+                await message.reply_text(sc("No se pudo guardar el plan. Inténtalo de nuevo."))
+                return
+            context.user_data.pop("admin_state", None)
+            schedule_data_backup(context.application, "plan Premium manual publicado en Tienda")
+            await message.reply_text(
+                card("✅ plan añadido a la Tienda", [
+                    f"Nombre: {html.escape(str(admin_state['title']), quote=False)}",
+                    f"Duración: {int(admin_state['days'])} días",
+                    f"Precio: {int(admin_state['price_cup'])} CUP",
+                    f"Canje con referidos: {referral_price}$" if referral_price else "Canje con referidos desactivado.",
+                    "Visible en la Tienda y Planes del bot; no aparece en la Tienda de la APK.",
+                    "El plan se activa al aprobar el pago.",
+                ]), reply_markup=InlineKeyboardMarkup([
+                    [btn("🗂️ administrar planes", callback_data="admin:store:plans")],
+                    [btn("🛍️ volver a Tienda", callback_data="admin:store")],
+                ]),
+            )
+            return
+
         if step == "store_name":
             title = text.strip()
             if not 1 <= len(title) <= 80 or any(ord(char) < 32 for char in title):
@@ -10508,12 +10945,15 @@ async def post_init(application: Application) -> None:
                 *payment_details_lines(),
             ]),
             reply_markup=InlineKeyboardMarkup(
-                payment_details_keyboard() + store_payment_method_keyboard(current["id"]).inline_keyboard
+                payment_details_keyboard() + [list(row) for row in
+                                              store_payment_method_keyboard(current["id"]).inline_keyboard]
             ),
         )
+        await notify_store_admins(application.bot, current)
         return True
 
     async def deliver_app_order_async(order: dict) -> bool:
+        await notify_store_admins(application.bot, order)
         success, _message = await deliver_store_order(application.bot, order)
         if success:
             schedule_data_backup(application, "canje de tienda desde APK")
@@ -10849,27 +11289,10 @@ async def sync_app_task_request(application: Application, action: str, user_id: 
                         "remote_delete_skipped": True}, 200
             return {"ok": False, "error": "delivery_changed"}, 409
         if len(messages) != len(expected_parts):
-            # Sin IDs históricos no existe una forma segura de localizar el mensaje
-            # remoto por contenido. No bloqueamos al usuario con un 409: retiramos
-            # la entrega del historial de la app y dejamos el resultado explícito.
-            removed = sync_api.remove_delivery_for_user(user_id, task_id, row)
-            if removed:
-                with _HISTORY_LOCK:
-                    current_history = _load_json(HISTORY_DATA_FILE)
-                    history_rows = current_history.get(str(user_id), [])
-                    if isinstance(history_rows, list):
-                        remaining = [entry for entry in history_rows
-                                     if not (isinstance(entry, dict) and entry.get("task_id") == task_id)]
-                        if remaining:
-                            current_history[str(user_id)] = remaining
-                        else:
-                            current_history.pop(str(user_id), None)
-                        _save_json(HISTORY_DATA_FILE, current_history)
-                schedule_data_backup(application, "limpieza de entrega ToDus sin IDs")
-                return {"ok": True, "task_id": task_id, "deleted_parts": 0,
-                        "remote_delete_skipped": True,
-                        "message": "Entrega retirada del historial; faltaban IDs remotos antiguos."}, 200
-            return {"ok": False, "error": "delivery_changed"}, 409
+            # Sin el ID exacto de cada parte no se puede borrar de forma segura.
+            # Conservamos el registro para que el usuario pueda reintentar después.
+            return {"ok": False, "error": "delivery_messages_incomplete",
+                    "message": "Faltan identificadores ToDus; se conserva la entrega."}, 409
         history_snapshot = all_task_history().get(str(user_id), [])
         if not isinstance(history_snapshot, list):
             history_snapshot = []

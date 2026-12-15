@@ -780,11 +780,14 @@ class RequestedFeatureTests(unittest.TestCase):
             finally:
                 bot.USERS_DATA_FILE = old_path
 
-    def test_quota_exhausted_offers_package_purchase_and_quota_actions(self):
+    def test_quota_exhausted_shows_quota_and_plans_without_package_purchase(self):
         buttons = all_buttons(quota_exhausted_keyboard())
-        self.assertIn("data_packages:open", [button.callback_data for button in buttons])
+        callbacks = [button.callback_data for button in buttons]
+        self.assertNotIn("data_packages:open", callbacks)
+        self.assertFalse(any(str(value or "").startswith("data_package:") for value in callbacks))
         self.assertIn("my_quota", [button.callback_data for button in buttons])
-        self.assertIn("paquete de", quota_exhausted_text())
+        self.assertIn("planes Premium", quota_exhausted_text())
+        self.assertNotIn("comprar paquete", quota_exhausted_text())
         self.assertNotIn("reinicia", quota_exhausted_text())
 
     def test_package_purchase_spends_referral_balance_and_adds_non_expiring_quota(self):
@@ -1202,7 +1205,7 @@ class MembershipCheckTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 bot_module.USERS_DATA_FILE = old_path
 
-    async def test_package_confirmation_callback_purchases_and_edits_same_message(self):
+    async def test_legacy_package_confirmation_callback_is_rejected_without_purchase(self):
         import bot as bot_module
         with tempfile.TemporaryDirectory() as directory:
             old_path = bot_module.USERS_DATA_FILE
@@ -1232,14 +1235,13 @@ class MembershipCheckTests(unittest.IsolatedAsyncioTestCase):
                 await button_callback(update, context)
 
                 query.answer.assert_awaited_once()
-                self.assertIn("500 MB", query_message.edit_text.call_args.args[0])
+                self.assertTrue(query.answer.call_args.kwargs.get("show_alert"))
+                self.assertIn("disponible.", query_message.edit_text.call_args.args[0])
                 markup = query_message.edit_text.call_args.kwargs["reply_markup"]
-                self.assertTrue(any(
-                    button.callback_data == "data_package:select:1gb"
-                    for button in all_buttons(markup)
-                ))
-                self.assertEqual(get_user_balance(123456), 0)
-                self.assertEqual(get_remaining_quota(123456), bot_module.FREE_JOIN_QUOTA_BYTES + 500 * bot_module.MIB)
+                self.assertFalse(any(str(button.callback_data or "").startswith("data_package:")
+                                     for button in all_buttons(markup)))
+                self.assertEqual(get_user_balance(123456), 5)
+                self.assertEqual(get_remaining_quota(123456), bot_module.FREE_JOIN_QUOTA_BYTES)
             finally:
                 bot_module.USERS_DATA_FILE = old_path
 

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from http.server import ThreadingHTTPServer
@@ -37,6 +38,7 @@ def _history(monkeypatch, tmp_path, rows):
 def _deliveries(monkeypatch, tmp_path):
     path = tmp_path / "sync_app.json"
     monkeypatch.setattr(sync_api, "STATE_FILE", path)
+    sync_api._write(sync_api._default_state())
     return path
 
 
@@ -477,3 +479,120 @@ async def test_job_cloud_delete_callback_keeps_references_when_remote_delete_fai
     assert bot.all_task_history()["42"]
     assert sync_api.deliveries_for_user(42)
     query.answer.assert_awaited()
+
+
+
+def _prepare_app_delivery(monkeypatch, tmp_path, *, age_hours=13, kind="app_download",
+                          task_id="apk-task", message_count=1, duplicate_message=False):
+    from datetime import datetime, timedelta, timezone
+
+    user_id = 42
+    now = time.time()
+    history_url = _owned_url(user_id, "apk-part.bin")
+    _history(monkeypatch, tmp_path, {str(user_id): [{
+        "task_id": task_id, "urls": [history_url], "filename": "apk-part.bin",
+    }]})
+    _deliveries(monkeypatch, tmp_path)
+    sync_api.record_delivery(
+        user_id, task_id, "apk-part.bin", 10, [history_url],
+        storage_backend="todus_native", remote_delete_supported=True, kind=kind,
+    )
+    state = sync_api._read()
+    state["deliveries"][str(user_id)][0]["created_at"] = int(now - age_hours * 60 * 60)
+    sync_api._write(state)
+
+    sent_path = tmp_path / "todus_sent_messages.json"
+    monkeypatch.setattr(bot, "TODUS_SENT_MESSAGES_FILE", str(sent_path))
+    sent_at = (datetime.now(timezone.utc) - timedelta(hours=age_hours)).isoformat()
+    messages = [
+        {"target": "5350911221", "message_id": f"apk-message-{index}",
+         "user_id": user_id, "task_id": task_id, "sent_at": sent_at}
+        for index in range(message_count)
+    ]
+    if duplicate_message and messages:
+        messages.append(dict(messages[0]))
+    bot._save_json(str(sent_path), {"messages": messages})
+    return user_id, task_id, messages
+
+
+@_run_async_test
+async def test_auto_cleanup_deletes_only_old_exact_apk_todus_delivery(monkeypatch, tmp_path):
+    user_id, task_id, messages = _prepare_app_delivery(monkeypatch, tmp_path)
+    delete_calls = []
+    monkeypatch.setattr(bot, "delete_todus_messages_for_delivery",
+                        lambda owner, task, **kwargs: (delete_calls.append((owner, task, kwargs)) or
+                                                       (len(messages), len(messages), True)))
+    monkeypatch.setattr(bot, "schedule_data_backup", lambda *_args, **_kwargs: None)
+    application = SimpleNamespace(bot_data={})
+
+    checked, deleted, skipped, failed = await bot.cleanup_expired_app_todus_deliveries(application)
+
+    assert (checked, deleted, skipped, failed) == (1, 1, 0, 0)
+    assert delete_calls == [(user_id, task_id, {"forget_on_success": False})]
+    assert sync_api.deliveries_for_user(user_id) == []
+    assert bot.all_task_history() == {}
+    assert bot._load_json(str(bot.TODUS_SENT_MESSAGES_FILE))["messages"] == []
+
+
+@_run_async_test
+async def test_auto_cleanup_skips_recent_and_non_apk_deliveries(monkeypatch, tmp_path):
+    _prepare_app_delivery(monkeypatch, tmp_path, age_hours=11)
+    result = await bot.cleanup_expired_app_todus_deliveries(SimpleNamespace(bot_data={}))
+    assert result == (1, 0, 1, 0)
+    assert sync_api.deliveries_for_user(42)
+
+    _prepare_app_delivery(monkeypatch, tmp_path, age_hours=13, kind="bot_delivery")
+    delete_calls = []
+    monkeypatch.setattr(bot, "delete_todus_messages_for_delivery",
+                        lambda *args, **kwargs: delete_calls.append((args, kwargs)))
+    checked, deleted, skipped, failed = await bot.cleanup_expired_app_todus_deliveries(
+        SimpleNamespace(bot_data={}),
+    )
+    assert (checked, deleted, skipped, failed) == (0, 0, 0, 0)
+    assert delete_calls == []
+    assert sync_api.deliveries_for_user(42)
+
+
+@_run_async_test
+async def test_auto_cleanup_skips_incomplete_or_ambiguous_message_association(monkeypatch, tmp_path):
+    _prepare_app_delivery(monkeypatch, tmp_path, message_count=0)
+    delete_calls = []
+    monkeypatch.setattr(bot, "delete_todus_messages_for_delivery",
+                        lambda *args, **kwargs: delete_calls.append((args, kwargs)))
+    checked, deleted, skipped, failed = await bot.cleanup_expired_app_todus_deliveries(
+        SimpleNamespace(bot_data={}),
+    )
+    assert (checked, deleted, skipped, failed) == (1, 0, 1, 0)
+    assert delete_calls == []
+    assert sync_api.deliveries_for_user(42)
+
+    _prepare_app_delivery(monkeypatch, tmp_path, duplicate_message=True)
+    checked, deleted, skipped, failed = await bot.cleanup_expired_app_todus_deliveries(
+        SimpleNamespace(bot_data={}),
+    )
+    assert (checked, deleted, skipped, failed) == (1, 0, 1, 0)
+    assert sync_api.deliveries_for_user(42)
+
+
+@_run_async_test
+async def test_auto_cleanup_remote_partial_failure_preserves_all_delivery_references(monkeypatch, tmp_path):
+    user_id, task_id, messages = _prepare_app_delivery(monkeypatch, tmp_path, message_count=2)
+    parts = ["https://s3.todus.cu/stream/users/df/42/part-1.bin",
+             "https://s3.todus.cu/stream/users/df/42/part-2.bin"]
+    state = sync_api._read()
+    state["deliveries"][str(user_id)][0]["parts"] = parts
+    sync_api._write(state)
+    expected_delivery = sync_api.delivery_for_user(user_id, task_id)
+    expected_history = bot.all_task_history()
+    expected_messages = bot._load_json(str(bot.TODUS_SENT_MESSAGES_FILE))["messages"]
+    monkeypatch.setattr(bot, "delete_todus_messages_for_delivery",
+                        lambda *_args, **_kwargs: (2, 1, False))
+
+    checked, deleted, skipped, failed = await bot.cleanup_expired_app_todus_deliveries(
+        SimpleNamespace(bot_data={}),
+    )
+
+    assert (checked, deleted, skipped, failed) == (1, 0, 0, 1)
+    assert sync_api.delivery_for_user(user_id, task_id) == expected_delivery
+    assert bot.all_task_history() == expected_history
+    assert bot._load_json(str(bot.TODUS_SENT_MESSAGES_FILE))["messages"] == expected_messages
