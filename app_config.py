@@ -5,7 +5,7 @@ import os
 
 DEFAULT_PUBLIC_SITE_URL = "https://tod4s3pro6-production.up.railway.app"
 ANDROID_UPDATE_MANIFEST_URL = (
-    "https://raw.githubusercontent.com/todusmigrar1-debug/tod4s3pro6/main/web/android-update.json"
+    "https://raw.githubusercontent.com/tod4s3migrar2/tod4s3pro6/main/web/android-update.json"
 )
 
 

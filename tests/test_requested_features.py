@@ -164,7 +164,7 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn('API_BASE = "https://tod4s3pro6-production.up.railway.app"', source)
         self.assertIn('UPDATE_MANIFEST_URL = "https://tod4s3pro6-production.up.railway.app/android-update.json"', source)
         self.assertIn('host.equals("tod4s3pro6-production.up.railway.app")', source)
-        self.assertIn("raw.githubusercontent.com/todusmigrar1-debug/tod4s3pro6", app_config)
+        self.assertIn("raw.githubusercontent.com/tod4s3migrar2/tod4s3pro6", app_config)
         self.assertEqual(release["manifest_url"], "https://tod4s3pro6-production.up.railway.app/android-update.json")
         self.assertIn('storeFile = rootProject.file("../debug")', app_gradle)
         self.assertIn('manifest.optString("manifest_url", "")', source)
@@ -232,7 +232,7 @@ class RequestedFeatureTests(unittest.TestCase):
         release = json.loads((root / "web/android-update.json").read_text())
         self.assertEqual(
             release["apk_url"],
-            f"https://raw.githubusercontent.com/todusmigrar1-debug/tod4s3pro6/main/{apks[0].name}",
+            f"https://raw.githubusercontent.com/tod4s3migrar2/tod4s3pro6/main/{apks[0].name}",
         )
         self.assertEqual(release["sha256"], hashlib.sha256(apks[0].read_bytes()).hexdigest())
         self.assertFalse((root / "Tod4S3-Sync-latest.apk").exists())
