@@ -229,11 +229,17 @@ class RequestedFeatureTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         source = (root / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
         manifest = (root / "sync-app/app/src/main/AndroidManifest.xml").read_text()
+        vpn_notice = source.split("private void showVpnNotice", 1)[1].split("private void dismissVpnNotice", 1)[0]
         self.assertIn("registerDefaultNetworkCallback(vpnNetworkCallback)", source)
         self.assertIn("NetworkCapabilities.TRANSPORT_VPN", source)
-        self.assertIn('setTitle("VPN detectada")', source)
-        self.assertIn("Desactiva la VPN para que Tod4S3 funcione correctamente.", source)
-        self.assertIn("los cargos internacionales dependen de tu operador", source)
+        self.assertIn('text("VPN detectada", 15, true)', vpn_notice)
+        self.assertIn("Desactívala para usar Tod4S3 correctamente.", vpn_notice)
+        self.assertIn("cargos internacionales dependen de tu operador móvil", vpn_notice)
+        self.assertIn("notice.setClickable(false)", vpn_notice)
+        self.assertIn("handler.postDelayed(vpnNoticeDismissRunnable, 8_000L)", vpn_notice)
+        self.assertNotIn("setPositiveButton", vpn_notice)
+        self.assertNotIn("ACTION_VPN_SETTINGS", vpn_notice)
+        self.assertNotIn("setCancelable(false)", vpn_notice)
         self.assertIn('android.permission.ACCESS_NETWORK_STATE', manifest)
 
     def test_repository_keeps_only_the_latest_versioned_apk(self):

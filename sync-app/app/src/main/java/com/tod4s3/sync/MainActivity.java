@@ -200,7 +200,8 @@ public final class MainActivity extends ComponentActivity {
     private ConnectivityManager.NetworkCallback vpnNetworkCallback;
     private boolean vpnCallbackRegistered;
     private boolean vpnActive;
-    private boolean vpnWarningVisible;
+    private View vpnNoticeOverlay;
+    private Runnable vpnNoticeDismissRunnable;
     private FrameLayout appRoot;
     private ScrollView appScroll;
     private ImageView wallpaperImageView;
@@ -423,6 +424,7 @@ public final class MainActivity extends ComponentActivity {
         loadToDusCredentials();
         android.util.Log.i(LOG_TAG, "Inicio de Tod4S3 Sync v" + appVersion() + " · Android API " + Build.VERSION.SDK_INT);
         buildUi();
+        registerVpnDetection();
         if (localUpdateBlocked) handler.post(this::showBannedScreen);
         ensureDownloadNotificationChannel();
         handler.postDelayed(this::requestNotificationPermissionIfNeeded, 1_200L);
@@ -508,35 +510,39 @@ public final class MainActivity extends ComponentActivity {
 
     @Override protected void onStop() {
         unregisterVpnDetection();
+        dismissVpnNotice();
         super.onStop();
     }
 
     private void registerVpnDetection() {
-        if (vpnCallbackRegistered) return;
-        Object service = getSystemService(CONNECTIVITY_SERVICE);
-        if (!(service instanceof ConnectivityManager)) return;
-        vpnConnectivityManager = (ConnectivityManager) service;
-        vpnNetworkCallback = new ConnectivityManager.NetworkCallback() {
-            @Override public void onAvailable(Network network) {
-                checkForActiveVpn();
-            }
+        if (!vpnCallbackRegistered) {
+            Object service = getSystemService(CONNECTIVITY_SERVICE);
+            if (service instanceof ConnectivityManager) {
+                vpnConnectivityManager = (ConnectivityManager) service;
+                vpnNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override public void onAvailable(Network network) {
+                        checkForActiveVpn();
+                    }
 
-            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
-                updateVpnStatus(capabilities != null
-                        && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
-            }
+                    @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+                        updateVpnStatus(capabilities != null
+                                && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
+                    }
 
-            @Override public void onLost(Network network) {
-                handler.postDelayed(MainActivity.this::checkForActiveVpn, 250L);
+                    @Override public void onLost(Network network) {
+                        handler.postDelayed(MainActivity.this::checkForActiveVpn, 250L);
+                    }
+                };
+                try {
+                    vpnConnectivityManager.registerDefaultNetworkCallback(vpnNetworkCallback);
+                    vpnCallbackRegistered = true;
+                } catch (Exception e) {
+                    android.util.Log.w(LOG_TAG, "No se pudo registrar la detección de VPN.", e);
+                }
             }
-        };
-        try {
-            vpnConnectivityManager.registerDefaultNetworkCallback(vpnNetworkCallback);
-            vpnCallbackRegistered = true;
-        } catch (Exception e) {
-            android.util.Log.w(LOG_TAG, "No se pudo registrar la detección de VPN.", e);
         }
         checkForActiveVpn();
+        if (vpnActive) showVpnNotice();
     }
 
     private void unregisterVpnDetection() {
@@ -564,23 +570,87 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void updateVpnStatus(boolean active) {
-        handler.post(() -> {
+        Runnable update = () -> {
             if (vpnActive == active) return;
             vpnActive = active;
-            if (active) showVpnWarning();
-        });
+            if (active) showVpnNotice();
+            else dismissVpnNotice();
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) update.run();
+        else handler.post(update);
     }
 
-    private void showVpnWarning() {
-        if (!vpnActive || vpnWarningVisible || isFinishing() || isDestroyed()) return;
-        vpnWarningVisible = true;
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("VPN detectada")
-                .setMessage("Desactiva la VPN para que Tod4S3 funcione correctamente. La VPN puede cambiar la ruta de conexión y consumir datos móviles; los cargos internacionales dependen de tu operador.")
-                .setPositiveButton("Entendido", null)
-                .create();
-        dialog.setOnDismissListener(ignored -> vpnWarningVisible = false);
-        dialog.show();
+    private void showVpnNotice() {
+        if (!vpnActive || isFinishing() || isDestroyed()) return;
+        if (appRoot == null) return;
+        if (vpnNoticeOverlay != null && vpnNoticeOverlay.getParent() == appRoot) return;
+
+        LinearLayout notice = new LinearLayout(this);
+        notice.setOrientation(LinearLayout.HORIZONTAL);
+        notice.setGravity(Gravity.CENTER_VERTICAL);
+        notice.setPadding(dp(15), dp(13), dp(17), dp(13));
+        notice.setBackground(gradientRect(
+                new int[]{Color.rgb(34, 21, 31), Color.rgb(17, 18, 26)}, 20,
+                Color.rgb(112, 43, 62)));
+        notice.setElevation(dp(10));
+        notice.setClickable(false);
+        notice.setFocusable(false);
+
+        TextView badge = text("VPN", 11, true);
+        badge.setGravity(Gravity.CENTER);
+        badge.setTextColor(Color.WHITE);
+        badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        badge.setBackground(gradientRect(
+                new int[]{Color.rgb(255, 69, 96), Color.rgb(178, 25, 54)}, 16, 0));
+        notice.addView(badge, new LinearLayout.LayoutParams(dp(46), dp(46)));
+
+        LinearLayout message = new LinearLayout(this);
+        message.setOrientation(LinearLayout.VERTICAL);
+        message.setPadding(dp(12), 0, 0, 0);
+        TextView title = text("VPN detectada", 15, true);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        message.addView(title);
+        TextView instruction = text("Desactívala para usar Tod4S3 correctamente.", 13, false);
+        instruction.setTextColor(Color.rgb(218, 219, 228));
+        instruction.setPadding(0, dp(3), 0, 0);
+        message.addView(instruction);
+        TextView dataNote = text("Los cargos internacionales dependen de tu operador móvil.", 11, false);
+        dataNote.setTextColor(secondaryTextColor());
+        dataNote.setPadding(0, dp(4), 0, 0);
+        message.addView(dataNote);
+        notice.addView(message, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP);
+        layout.setMargins(dp(16), dp(16), dp(16), 0);
+        appRoot.addView(notice, layout);
+        vpnNoticeOverlay = notice;
+        notice.setAlpha(0f);
+        notice.setTranslationY(-dp(14));
+        notice.animate().alpha(1f).translationY(0f).setDuration(220L).start();
+
+        vpnNoticeDismissRunnable = () -> {
+            if (vpnNoticeOverlay != notice) return;
+            notice.animate().alpha(0f).translationY(-dp(14)).setDuration(180L).withEndAction(() -> {
+                if (vpnNoticeOverlay == notice) {
+                    if (notice.getParent() == appRoot) appRoot.removeView(notice);
+                    vpnNoticeOverlay = null;
+                    vpnNoticeDismissRunnable = null;
+                }
+            }).start();
+        };
+        handler.postDelayed(vpnNoticeDismissRunnable, 8_000L);
+    }
+
+    private void dismissVpnNotice() {
+        if (vpnNoticeDismissRunnable != null) handler.removeCallbacks(vpnNoticeDismissRunnable);
+        vpnNoticeDismissRunnable = null;
+        View notice = vpnNoticeOverlay;
+        vpnNoticeOverlay = null;
+        if (notice != null) {
+            notice.animate().cancel();
+            if (notice.getParent() == appRoot) appRoot.removeView(notice);
+        }
     }
 
     @Override protected void onResume() {
@@ -9690,6 +9760,7 @@ public final class MainActivity extends ComponentActivity {
             aiTextToSpeech = null;
             aiTtsReady = false;
         }
+        dismissVpnNotice();
         super.onDestroy();
     }
 }
