@@ -200,8 +200,8 @@ public final class MainActivity extends ComponentActivity {
     private ConnectivityManager.NetworkCallback vpnNetworkCallback;
     private boolean vpnCallbackRegistered;
     private boolean vpnActive;
+    private boolean vpnNoticeAcknowledged;
     private View vpnNoticeOverlay;
-    private Runnable vpnNoticeDismissRunnable;
     private FrameLayout appRoot;
     private ScrollView appScroll;
     private ImageView wallpaperImageView;
@@ -574,78 +574,98 @@ public final class MainActivity extends ComponentActivity {
             if (vpnActive == active) return;
             vpnActive = active;
             if (active) showVpnNotice();
-            else dismissVpnNotice();
+            else {
+                vpnNoticeAcknowledged = false;
+                dismissVpnNotice();
+            }
         };
         if (Looper.myLooper() == Looper.getMainLooper()) update.run();
         else handler.post(update);
     }
 
     private void showVpnNotice() {
-        if (!vpnActive || isFinishing() || isDestroyed()) return;
+        if (!vpnActive || vpnNoticeAcknowledged || isFinishing() || isDestroyed()) return;
         if (appRoot == null) return;
         if (vpnNoticeOverlay != null && vpnNoticeOverlay.getParent() == appRoot) return;
 
-        LinearLayout notice = new LinearLayout(this);
-        notice.setOrientation(LinearLayout.HORIZONTAL);
-        notice.setGravity(Gravity.CENTER_VERTICAL);
-        notice.setPadding(dp(15), dp(13), dp(8), dp(13));
-        notice.setBackground(gradientRect(
-                new int[]{Color.rgb(34, 21, 31), Color.rgb(17, 18, 26)}, 20,
-                Color.rgb(112, 43, 62)));
-        notice.setElevation(dp(10));
-        notice.setClickable(false);
-        notice.setFocusable(false);
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(Color.argb(116, 8, 8, 14));
+        overlay.setClickable(false);
+        overlay.setFocusable(false);
 
-        LinearLayout message = new LinearLayout(this);
-        message.setOrientation(LinearLayout.VERTICAL);
-        message.setPadding(dp(2), 0, dp(6), 0);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        panel.setPadding(dp(22), dp(18), dp(22), dp(22));
+        panel.setBackground(gradientRect(
+                new int[]{Color.rgb(35, 22, 34), Color.rgb(17, 18, 27)}, 28,
+                Color.rgb(112, 43, 62)));
+        panel.setElevation(dp(18));
+        panel.setClickable(false);
+        panel.setFocusable(false);
+
+        ImageView illustration = new ImageView(this);
+        illustration.setImageResource(R.drawable.vpn_notice_illustration);
+        illustration.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        illustration.setContentDescription("Ilustración de una VPN activa en un teléfono");
+        LinearLayout.LayoutParams illustrationParams = new LinearLayout.LayoutParams(-1, dp(166));
+        illustrationParams.bottomMargin = dp(8);
+        panel.addView(illustration, illustrationParams);
+
         TextView instruction = text(
-                "Usted está usando una VPN. Por favor, desactívela para usar la aplicación.", 14, true);
+                "Usted está usando una VPN. Por favor, desactive la VPN para que su aplicación funcione correctamente. "
+                        + "Con la VPN activa, podría consumir datos internacionales en lugar de los datos nacionales de ToDus.",
+                16, true);
         instruction.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        instruction.setGravity(Gravity.CENTER);
         instruction.setTextColor(Color.rgb(218, 219, 228));
-        message.addView(instruction);
-        notice.addView(message, new LinearLayout.LayoutParams(0, -2, 1f));
+        instruction.setLineSpacing(dp(3), 1f);
+        instruction.setPadding(0, dp(4), 0, dp(20));
+        panel.addView(instruction, new LinearLayout.LayoutParams(-1, -2));
 
-        TextView close = text("×", 24, true);
-        close.setGravity(Gravity.CENTER);
-        close.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-        close.setTextColor(Color.WHITE);
-        close.setContentDescription("Cerrar aviso VPN");
-        close.setBackground(gradientRect(
-                new int[]{Color.rgb(72, 37, 51), Color.rgb(48, 29, 40)}, 14,
-                Color.rgb(112, 43, 62)));
-        close.setClickable(true);
-        close.setFocusable(true);
-        close.setOnClickListener(v -> dismissVpnNotice());
-        LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(dp(40), dp(40));
-        closeParams.leftMargin = dp(6);
-        notice.addView(close, closeParams);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER);
+        Button exitButton = secondaryButton("Salir");
+        exitButton.setContentDescription("Salir de Tod4S3");
+        exitButton.setOnClickListener(v -> {
+            vpnNoticeAcknowledged = true;
+            finishAffinity();
+        });
+        Button continueButton = primaryButton("Continuar");
+        continueButton.setContentDescription("Continuar usando Tod4S3");
+        continueButton.setOnClickListener(v -> resolveVpnNotice());
+        LinearLayout.LayoutParams exitParams = new LinearLayout.LayoutParams(0, dp(54), 1f);
+        exitParams.rightMargin = dp(6);
+        LinearLayout.LayoutParams continueParams = new LinearLayout.LayoutParams(0, dp(54), 1f);
+        continueParams.leftMargin = dp(6);
+        actions.addView(exitButton, exitParams);
+        actions.addView(continueButton, continueParams);
+        panel.addView(actions, new LinearLayout.LayoutParams(-1, -2));
 
-        FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP);
-        layout.setMargins(dp(16), dp(16), dp(16), 0);
-        appRoot.addView(notice, layout);
-        vpnNoticeOverlay = notice;
-        notice.setAlpha(0f);
-        notice.setTranslationY(-dp(14));
-        notice.animate().alpha(1f).translationY(0f).setDuration(220L).start();
+        int availableWidth = appRoot.getWidth() > 0
+                ? appRoot.getWidth() - dp(32)
+                : getResources().getDisplayMetrics().widthPixels - dp(32);
+        int panelWidth = Math.min(dp(380), Math.max(dp(240), availableWidth));
+        FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(
+                panelWidth, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        overlay.addView(panel, panelParams);
+        appRoot.addView(overlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        vpnNoticeOverlay = overlay;
+        overlay.setAlpha(0f);
+        panel.setScaleX(0.96f);
+        panel.setScaleY(0.96f);
+        overlay.animate().alpha(1f).setDuration(180L).start();
+        panel.animate().scaleX(1f).scaleY(1f).setDuration(220L).start();
+    }
 
-        vpnNoticeDismissRunnable = () -> {
-            if (vpnNoticeOverlay != notice) return;
-            notice.animate().alpha(0f).translationY(-dp(14)).setDuration(180L).withEndAction(() -> {
-                if (vpnNoticeOverlay == notice) {
-                    if (notice.getParent() == appRoot) appRoot.removeView(notice);
-                    vpnNoticeOverlay = null;
-                    vpnNoticeDismissRunnable = null;
-                }
-            }).start();
-        };
-        handler.postDelayed(vpnNoticeDismissRunnable, 8_000L);
+    private void resolveVpnNotice() {
+        vpnNoticeAcknowledged = true;
+        dismissVpnNotice();
     }
 
     private void dismissVpnNotice() {
-        if (vpnNoticeDismissRunnable != null) handler.removeCallbacks(vpnNoticeDismissRunnable);
-        vpnNoticeDismissRunnable = null;
         View notice = vpnNoticeOverlay;
         vpnNoticeOverlay = null;
         if (notice != null) {
