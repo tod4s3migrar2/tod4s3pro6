@@ -606,8 +606,9 @@ public final class MainActivity extends ComponentActivity {
         message.addView(instruction);
         notice.addView(message, new LinearLayout.LayoutParams(0, -2, 1f));
 
-        TextView close = text("↑", 22, true);
+        TextView close = text("×", 24, true);
         close.setGravity(Gravity.CENTER);
+        close.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
         close.setTextColor(Color.WHITE);
         close.setContentDescription("Cerrar aviso VPN");
         close.setBackground(gradientRect(
