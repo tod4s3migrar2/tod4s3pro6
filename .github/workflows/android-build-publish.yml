@@ -87,7 +87,7 @@ jobs:
           manifest={
               "version_code":int(code),
               "version_name":name,
-              "manifest_url":"https://tod4s3pro6-production.up.railway.app/android-update.json",
+              "manifest_url":"https://tod4s3pro6-production-6bad28b2.up.railway.app/android-update.json",
               "apk_url":f"https://raw.githubusercontent.com/{repository}/main/{apk_file}",
               "sha256":digest,
           }

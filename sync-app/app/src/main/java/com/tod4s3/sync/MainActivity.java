@@ -15,6 +15,9 @@ import android.content.ContentValues;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -110,8 +113,8 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 public final class MainActivity extends ComponentActivity {
-    private static final String API_BASE = "https://tod4s3pro6-production.up.railway.app";
-    private static final String UPDATE_MANIFEST_URL = "https://tod4s3pro6-production.up.railway.app/android-update.json";
+    private static final String API_BASE = "https://tod4s3pro6-production-6bad28b2.up.railway.app";
+    private static final String UPDATE_MANIFEST_URL = "https://tod4s3pro6-production-6bad28b2.up.railway.app/android-update.json";
     private static final String PAYMENT_CONFIRMATION_NUMBER = "58449084";
     private static final String PAYMENT_CARD_NUMBER = "9227069995422782";
     private static final String LOG_TAG = "Tod4S3Sync";
@@ -193,6 +196,11 @@ public final class MainActivity extends ComponentActivity {
     };
 
     private android.content.SharedPreferences prefs;
+    private ConnectivityManager vpnConnectivityManager;
+    private ConnectivityManager.NetworkCallback vpnNetworkCallback;
+    private boolean vpnCallbackRegistered;
+    private boolean vpnActive;
+    private boolean vpnWarningVisible;
     private FrameLayout appRoot;
     private ScrollView appScroll;
     private ImageView wallpaperImageView;
@@ -491,6 +499,88 @@ public final class MainActivity extends ComponentActivity {
         String message = pendingPremiumShareText;
         pendingPremiumShareText = "";
         sharePremiumReceipt(receiptUri, message);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        registerVpnDetection();
+    }
+
+    @Override protected void onStop() {
+        unregisterVpnDetection();
+        super.onStop();
+    }
+
+    private void registerVpnDetection() {
+        if (vpnCallbackRegistered) return;
+        Object service = getSystemService(CONNECTIVITY_SERVICE);
+        if (!(service instanceof ConnectivityManager)) return;
+        vpnConnectivityManager = (ConnectivityManager) service;
+        vpnNetworkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network network) {
+                checkForActiveVpn();
+            }
+
+            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+                updateVpnStatus(capabilities != null
+                        && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
+            }
+
+            @Override public void onLost(Network network) {
+                handler.postDelayed(MainActivity.this::checkForActiveVpn, 250L);
+            }
+        };
+        try {
+            vpnConnectivityManager.registerDefaultNetworkCallback(vpnNetworkCallback);
+            vpnCallbackRegistered = true;
+        } catch (Exception e) {
+            android.util.Log.w(LOG_TAG, "No se pudo registrar la detección de VPN.", e);
+        }
+        checkForActiveVpn();
+    }
+
+    private void unregisterVpnDetection() {
+        if (!vpnCallbackRegistered || vpnConnectivityManager == null || vpnNetworkCallback == null) return;
+        try {
+            vpnConnectivityManager.unregisterNetworkCallback(vpnNetworkCallback);
+        } catch (Exception e) {
+            android.util.Log.d(LOG_TAG, "No se pudo liberar el monitor de VPN.", e);
+        }
+        vpnCallbackRegistered = false;
+        vpnNetworkCallback = null;
+    }
+
+    private void checkForActiveVpn() {
+        try {
+            if (vpnConnectivityManager == null) return;
+            Network activeNetwork = vpnConnectivityManager.getActiveNetwork();
+            NetworkCapabilities capabilities = activeNetwork == null
+                    ? null : vpnConnectivityManager.getNetworkCapabilities(activeNetwork);
+            updateVpnStatus(capabilities != null
+                    && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
+        } catch (Exception e) {
+            android.util.Log.d(LOG_TAG, "No se pudo consultar el estado de la VPN.", e);
+        }
+    }
+
+    private void updateVpnStatus(boolean active) {
+        handler.post(() -> {
+            if (vpnActive == active) return;
+            vpnActive = active;
+            if (active) showVpnWarning();
+        });
+    }
+
+    private void showVpnWarning() {
+        if (!vpnActive || vpnWarningVisible || isFinishing() || isDestroyed()) return;
+        vpnWarningVisible = true;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("VPN detectada")
+                .setMessage("Desactiva la VPN para que Tod4S3 funcione correctamente. La VPN puede cambiar la ruta de conexión y consumir datos móviles; los cargos internacionales dependen de tu operador.")
+                .setPositiveButton("Entendido", null)
+                .create();
+        dialog.setOnDismissListener(ignored -> vpnWarningVisible = false);
+        dialog.show();
     }
 
     @Override protected void onResume() {
@@ -843,7 +933,7 @@ public final class MainActivity extends ComponentActivity {
                     && (host.equals("raw.githubusercontent.com") || host.equals("github.com")
                     || host.equals("release-assets.githubusercontent.com")
                     || host.equals("objects.githubusercontent.com")
-                    || host.equals("tod4s3pro6-production.up.railway.app"));
+                    || host.equals("tod4s3pro6-production-6bad28b2.up.railway.app"));
         } catch (Exception e) {
             return false;
         }

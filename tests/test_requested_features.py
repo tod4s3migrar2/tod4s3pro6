@@ -161,11 +161,11 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn('if (prefs != null) checkForAppUpdate(true)', source)
         self.assertIn('connection.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")', source)
         self.assertNotIn('putLong(PREF_LAST_UPDATE_CHECK, now)', source)
-        self.assertIn('API_BASE = "https://tod4s3pro6-production.up.railway.app"', source)
-        self.assertIn('UPDATE_MANIFEST_URL = "https://tod4s3pro6-production.up.railway.app/android-update.json"', source)
-        self.assertIn('host.equals("tod4s3pro6-production.up.railway.app")', source)
+        self.assertIn('API_BASE = "https://tod4s3pro6-production-6bad28b2.up.railway.app"', source)
+        self.assertIn('UPDATE_MANIFEST_URL = "https://tod4s3pro6-production-6bad28b2.up.railway.app/android-update.json"', source)
+        self.assertIn('host.equals("tod4s3pro6-production-6bad28b2.up.railway.app")', source)
         self.assertIn("raw.githubusercontent.com/tod4s3migrar2/tod4s3pro6", app_config)
-        self.assertEqual(release["manifest_url"], "https://tod4s3pro6-production.up.railway.app/android-update.json")
+        self.assertEqual(release["manifest_url"], "https://tod4s3pro6-production-6bad28b2.up.railway.app/android-update.json")
         self.assertIn('storeFile = rootProject.file("../debug")', app_gradle)
         self.assertIn('manifest.optString("manifest_url", "")', source)
         self.assertIn('PREF_UPDATE_MANIFEST_URL', source)
@@ -214,7 +214,7 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn("STATUS_PENDING_USER_ACTION", installer)
         self.assertIn("GITHUB_REPOSITORY", workflow)
         self.assertIn("raw.githubusercontent.com", workflow)
-        self.assertIn("tod4s3pro6-production.up.railway.app/android-update.json", workflow)
+        self.assertIn("tod4s3pro6-production-6bad28b2.up.railway.app/android-update.json", workflow)
         self.assertIn("android-actions/setup-android@v4", workflow)
         self.assertIn("find . -maxdepth 1 -type f -name 'Tod4S3-Sync-v*.apk'", workflow)
         self.assertIn('for candidate in Tod4S3-Sync-v*.apk; do', workflow)
@@ -224,6 +224,17 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn("git add -u -- 'Tod4S3-Sync*.apk' web/android-update.json", workflow)
         self.assertIn('apk_file=sys.argv[1:]', workflow)
         self.assertIn('main/{apk_file}', workflow)
+
+    def test_android_warns_when_vpn_is_active(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
+        manifest = (root / "sync-app/app/src/main/AndroidManifest.xml").read_text()
+        self.assertIn("registerDefaultNetworkCallback(vpnNetworkCallback)", source)
+        self.assertIn("NetworkCapabilities.TRANSPORT_VPN", source)
+        self.assertIn('setTitle("VPN detectada")', source)
+        self.assertIn("Desactiva la VPN para que Tod4S3 funcione correctamente.", source)
+        self.assertIn("los cargos internacionales dependen de tu operador", source)
+        self.assertIn('android.permission.ACCESS_NETWORK_STATE', manifest)
 
     def test_repository_keeps_only_the_latest_versioned_apk(self):
         root = Path(__file__).resolve().parents[1]
