@@ -1,7 +1,7 @@
 {
-  "version_code": 167,
-  "version_name": "1.8.1",
+  "version_code": 168,
+  "version_name": "1.8.2",
   "manifest_url": "https://tod4s3pro6-production-6bad28b2.up.railway.app/android-update.json",
-  "apk_url": "https://raw.githubusercontent.com/tod4s3migrar2/tod4s3pro6/main/Tod4S3-Sync-v1.8.1-signed.apk",
-  "sha256": "16fc71a25dbec479260f05d2ff737f2871952d135ceca860728308651e525b8a"
+  "apk_url": "https://raw.githubusercontent.com/tod4s3migrar2/tod4s3pro6/main/Tod4S3-Sync-v1.8.2-signed.apk",
+  "sha256": "a5756cc3e30eeda9285382568598cd6cda0543cccf09c9e82233f87af6187c94"
 }
