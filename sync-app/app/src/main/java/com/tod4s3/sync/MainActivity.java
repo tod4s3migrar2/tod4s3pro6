@@ -588,7 +588,7 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout notice = new LinearLayout(this);
         notice.setOrientation(LinearLayout.HORIZONTAL);
         notice.setGravity(Gravity.CENTER_VERTICAL);
-        notice.setPadding(dp(15), dp(13), dp(17), dp(13));
+        notice.setPadding(dp(15), dp(13), dp(8), dp(13));
         notice.setBackground(gradientRect(
                 new int[]{Color.rgb(34, 21, 31), Color.rgb(17, 18, 26)}, 20,
                 Color.rgb(112, 43, 62)));
@@ -596,29 +596,29 @@ public final class MainActivity extends ComponentActivity {
         notice.setClickable(false);
         notice.setFocusable(false);
 
-        TextView badge = text("VPN", 11, true);
-        badge.setGravity(Gravity.CENTER);
-        badge.setTextColor(Color.WHITE);
-        badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        badge.setBackground(gradientRect(
-                new int[]{Color.rgb(255, 69, 96), Color.rgb(178, 25, 54)}, 16, 0));
-        notice.addView(badge, new LinearLayout.LayoutParams(dp(46), dp(46)));
-
         LinearLayout message = new LinearLayout(this);
         message.setOrientation(LinearLayout.VERTICAL);
-        message.setPadding(dp(12), 0, 0, 0);
-        TextView title = text("VPN detectada", 15, true);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        message.addView(title);
-        TextView instruction = text("Desactívala para usar Tod4S3 correctamente.", 13, false);
+        message.setPadding(dp(2), 0, dp(6), 0);
+        TextView instruction = text(
+                "Usted está usando una VPN. Por favor, desactívela para usar la aplicación.", 14, true);
+        instruction.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         instruction.setTextColor(Color.rgb(218, 219, 228));
-        instruction.setPadding(0, dp(3), 0, 0);
         message.addView(instruction);
-        TextView dataNote = text("Los cargos internacionales dependen de tu operador móvil.", 11, false);
-        dataNote.setTextColor(secondaryTextColor());
-        dataNote.setPadding(0, dp(4), 0, 0);
-        message.addView(dataNote);
         notice.addView(message, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView close = text("↑", 22, true);
+        close.setGravity(Gravity.CENTER);
+        close.setTextColor(Color.WHITE);
+        close.setContentDescription("Cerrar aviso VPN");
+        close.setBackground(gradientRect(
+                new int[]{Color.rgb(72, 37, 51), Color.rgb(48, 29, 40)}, 14,
+                Color.rgb(112, 43, 62)));
+        close.setClickable(true);
+        close.setFocusable(true);
+        close.setOnClickListener(v -> dismissVpnNotice());
+        LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(dp(40), dp(40));
+        closeParams.leftMargin = dp(6);
+        notice.addView(close, closeParams);
 
         FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP);
