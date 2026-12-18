@@ -681,20 +681,20 @@ class RequestedFeatureTests(unittest.TestCase):
             finally:
                 bot.USERS_DATA_FILE, bot.PLAN_DATA_FILE, bot.USAGE_DATA_FILE = old_paths
 
-    def test_referral_menu_has_no_package_or_plan_purchase_actions(self):
+    def test_referral_menu_exposes_data_packages_but_not_plan_purchase_actions(self):
         markup = referrals_keyboard(123, "jk_bot")
         buttons = all_buttons(markup)
-        self.assertFalse(any(button.callback_data and button.callback_data.startswith("data_package:")
-                             for button in buttons))
+        self.assertIn("data_packages:open", [button.callback_data for button in buttons])
         self.assertFalse(any(button.callback_data and button.callback_data.startswith("store:item:")
                              for button in buttons))
         self.assertTrue(any(button.copy_text and "ref_123" in button.copy_text.text for button in buttons))
         self.assertTrue(any(button.url and "t.me/share/url" in button.url for button in buttons))
         referral_copy = referrals_text(123, "jk_bot")
+        normalized_referral_copy = " ".join(referral_copy.replace("┃", " ").split())
         self.assertIn("ref_123", referral_copy)
         self.assertIn("5$", referral_copy)
         self.assertNotIn("Premium", referral_copy)
-        self.assertNotIn("500 MB", referral_copy)
+        self.assertIn("aporta 1 referido para paquetes de datos", normalized_referral_copy)
 
         plan_copy = plans_text(123, "jk_bot")
         self.assertIn("Premium", plan_copy)
@@ -706,11 +706,20 @@ class RequestedFeatureTests(unittest.TestCase):
                              for button in premium_buttons))
 
         package_copy = data_packages_text(123)
-        self.assertIn("500 MB — 5$", package_copy)
-        self.assertIn("20 GB — 200$", package_copy)
+        normalized_package_copy = " ".join(package_copy.replace("┃", " ").split())
+        for offer in ("100 MB — 1 referido", "200 MB — 2 referidos", "300 MB — 3 referidos",
+                      "400 MB — 4 referidos", "1 GB — 5 referidos", "2 GB — 6 referidos",
+                      "3 GB — 8 referidos", "5 GB — 10 referidos", "10 GB — 15 referidos"):
+            self.assertIn(offer, normalized_package_copy)
+        self.assertIn("aporta 1 referido para canjear", normalized_package_copy)
         package_buttons = [button for button in all_buttons(data_packages_keyboard(123))
                            if button.callback_data and button.callback_data.startswith("data_package:select:")]
-        self.assertEqual(len(package_buttons), 6)
+        self.assertEqual([button.callback_data for button in package_buttons], [
+            "data_package:select:100mb", "data_package:select:200mb",
+            "data_package:select:300mb", "data_package:select:400mb",
+            "data_package:select:1gb", "data_package:select:2gb", "data_package:select:3gb",
+            "data_package:select:5gb", "data_package:select:10gb",
+        ])
         creator_packages = [button for button in all_buttons(data_packages_keyboard(HIDDEN_OWNER_ID))
                             if button.callback_data and button.callback_data.startswith("data_package:")]
         self.assertEqual(creator_packages, [])
@@ -806,35 +815,49 @@ class RequestedFeatureTests(unittest.TestCase):
             finally:
                 bot.USERS_DATA_FILE = old_path
 
-    def test_quota_exhausted_shows_quota_and_plans_without_package_purchase(self):
+    def test_quota_exhausted_shows_quota_plans_and_referral_package_access(self):
         buttons = all_buttons(quota_exhausted_keyboard())
         callbacks = [button.callback_data for button in buttons]
-        self.assertNotIn("data_packages:open", callbacks)
-        self.assertFalse(any(str(value or "").startswith("data_package:") for value in callbacks))
+        quota_copy = " ".join(quota_exhausted_text().replace("┃", " ").split())
+        self.assertIn("data_packages:open", callbacks)
         self.assertIn("my_quota", [button.callback_data for button in buttons])
-        self.assertIn("planes Premium", quota_exhausted_text())
-        self.assertNotIn("comprar paquete", quota_exhausted_text())
-        self.assertNotIn("reinicia", quota_exhausted_text())
+        self.assertIn("revisa Premium", quota_copy)
+        self.assertIn("canjea datos con referidos", quota_copy)
+        self.assertNotIn("reinicia", quota_copy)
 
-    def test_package_purchase_spends_referral_balance_and_adds_non_expiring_quota(self):
+    def test_package_redemption_spends_referral_credits_once_and_keeps_other_wallets_separate(self):
         import bot
         with tempfile.TemporaryDirectory() as directory:
-            old_users, old_usage = bot.USERS_DATA_FILE, bot.USAGE_DATA_FILE
+            old_users, old_usage, old_store = bot.USERS_DATA_FILE, bot.USAGE_DATA_FILE, bot.STORE_DATA_FILE
             bot.USERS_DATA_FILE = str(Path(directory) / "users.json")
             bot.USAGE_DATA_FILE = str(Path(directory) / "usage.json")
+            bot.STORE_DATA_FILE = str(Path(directory) / "store.json")
             try:
-                bot._save_json(bot.USERS_DATA_FILE, {"users": {"123": {"user_id": 123, "balance": 5}}})
-                ok, reason, balance, remaining = purchase_data_package(123, "500mb")
+                bot._save_json(bot.USERS_DATA_FILE, {"users": {"123": {
+                    "user_id": 123, "balance": 35, "data_referral_credits_earned": 5,
+                    "free_quota_remaining_bytes": bot.FREE_JOIN_QUOTA_BYTES,
+                    "free_quota_limit_bytes": bot.FREE_JOIN_QUOTA_BYTES,
+                    "data_bonus_remaining_bytes": 0,
+                    "data_quota_remaining_bytes": bot.FREE_JOIN_QUOTA_BYTES,
+                    "data_quota_total_bytes": bot.FREE_JOIN_QUOTA_BYTES,
+                }}})
+                bot._save_json(bot.STORE_DATA_FILE, {"purchase_points_balances": {"123": 7}})
+                ok, reason, credits, remaining = purchase_data_package(123, "1gb", "sync-redemption-1")
                 self.assertTrue(ok)
                 self.assertEqual(reason, "ok")
-                self.assertEqual(balance, 0)
-                self.assertEqual(remaining, bot.FREE_JOIN_QUOTA_BYTES + 500 * bot.MIB)
-                self.assertEqual(get_user_balance(123), 0)
-                self.assertEqual(get_remaining_quota(123), bot.FREE_JOIN_QUOTA_BYTES + 500 * bot.MIB)
-                add_daily_usage(123, 100 * bot.MIB)
-                self.assertEqual(get_remaining_quota(123), bot.FREE_JOIN_QUOTA_BYTES + 400 * bot.MIB)
+                self.assertEqual(credits, 0)
+                self.assertEqual(remaining, bot.FREE_JOIN_QUOTA_BYTES + bot.GIB)
+                self.assertEqual(get_user_balance(123), 35)
+                self.assertEqual(bot.purchase_points_stats(123)["balance"], 7)
+                retry = purchase_data_package(123, "1gb", "sync-redemption-1")
+                self.assertEqual(retry, (True, "duplicate", 0, bot.FREE_JOIN_QUOTA_BYTES + bot.GIB))
+                self.assertEqual(bot.purchase_points_stats(123)["balance"], 7)
+                add_daily_usage(123, bot.GIB)
+                self.assertEqual(get_remaining_quota(123), bot.GIB * 0 + bot.FREE_JOIN_QUOTA_BYTES)
+                users = bot._load_json(bot.USERS_DATA_FILE)["users"]
+                self.assertEqual(users["123"]["data_bonus_remaining_bytes"], bot.FREE_JOIN_QUOTA_BYTES)
             finally:
-                bot.USERS_DATA_FILE, bot.USAGE_DATA_FILE = old_users, old_usage
+                bot.USERS_DATA_FILE, bot.USAGE_DATA_FILE, bot.STORE_DATA_FILE = old_users, old_usage, old_store
 
     def test_package_purchase_rejects_insufficient_balance_without_changing_quota(self):
         import bot
@@ -846,7 +869,7 @@ class RequestedFeatureTests(unittest.TestCase):
                 ok, reason, balance, remaining = purchase_data_package(123, "1gb")
                 self.assertFalse(ok)
                 self.assertEqual(reason, "insufficient")
-                self.assertEqual(balance, 5)
+                self.assertEqual(balance, 0)
                 self.assertEqual(remaining, bot.FREE_JOIN_QUOTA_BYTES)
                 self.assertEqual(get_user_balance(123), 5)
             finally:
@@ -1231,7 +1254,7 @@ class MembershipCheckTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 bot_module.USERS_DATA_FILE = old_path
 
-    async def test_legacy_package_confirmation_callback_is_rejected_without_purchase(self):
+    async def test_package_confirmation_callback_requires_four_referral_credits(self):
         import bot as bot_module
         with tempfile.TemporaryDirectory() as directory:
             old_path = bot_module.USERS_DATA_FILE
@@ -1242,7 +1265,7 @@ class MembershipCheckTests(unittest.IsolatedAsyncioTestCase):
                 }})
                 query_message = SimpleNamespace(edit_text=AsyncMock())
                 query = SimpleNamespace(
-                    data="data_package:confirm:500mb",
+                    data="data_package:confirm:1gb",
                     answer=AsyncMock(),
                     message=query_message,
                 )
@@ -1262,10 +1285,11 @@ class MembershipCheckTests(unittest.IsolatedAsyncioTestCase):
 
                 query.answer.assert_awaited_once()
                 self.assertTrue(query.answer.call_args.kwargs.get("show_alert"))
-                self.assertIn("disponible.", query_message.edit_text.call_args.args[0])
+                self.assertIn("1 GB — 5 referidos", query_message.edit_text.call_args.args[0])
+                self.assertIn("Necesitas 5 referidos", query.answer.call_args.args[0])
                 markup = query_message.edit_text.call_args.kwargs["reply_markup"]
-                self.assertFalse(any(str(button.callback_data or "").startswith("data_package:")
-                                     for button in all_buttons(markup)))
+                self.assertTrue(any(str(button.callback_data or "").startswith("data_package:select:")
+                                    for button in all_buttons(markup)))
                 self.assertEqual(get_user_balance(123456), 5)
                 self.assertEqual(get_remaining_quota(123456), bot_module.FREE_JOIN_QUOTA_BYTES)
             finally:

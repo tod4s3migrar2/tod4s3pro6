@@ -93,6 +93,50 @@ class SyncAppTaskHttpTests(unittest.TestCase):
                     self.assertEqual(data["error"], "invalid_url")
         self.assertEqual(called, [])
 
+    def test_data_package_redemption_is_authenticated_and_rejects_client_pricing(self):
+        received = []
+
+        def bridge(action, user_id, payload):
+            received.append((action, user_id, payload))
+            return {"ok": True, "package_id": payload["package_id"], "data_package_credits": 0}, 200
+
+        web_store.configure_app_task_bridge(bridge)
+        identity = lambda token: {"user_id": 735, "device_id": "device-1"} if token == "app-token" else None
+        with (
+            patch.object(web_store.sync_api, "app_identity_for_token", side_effect=identity),
+            patch.object(web_store.sync_api, "user_id_for_token", side_effect=lambda token: 735 if token == "app-token" else None),
+        ):
+            status, data = self._request("POST", "/api/app/data-packages/redeem", {
+                "package_id": "1gb", "redemption_id": "stable-request-1", "cost": 0,
+            })
+            self.assertEqual(status, 400)
+            self.assertEqual(data["error"], "unexpected_data_package_field")
+
+            for body, expected_error in (
+                ({"package_id": "100gb", "redemption_id": "request-2"}, "invalid_data_package"),
+                ({"package_id": "1gb", "redemption_id": "bad id"}, "invalid_request_id"),
+            ):
+                status, data = self._request("POST", "/api/app/data-packages/redeem", body)
+                self.assertEqual(status, 400)
+                self.assertEqual(data["error"], expected_error)
+
+            status, data = self._request("POST", "/api/app/data-packages/redeem", {
+                "package_id": "1gb", "redemption_id": "stable-request-1",
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(data["package_id"], "1gb")
+
+            status, data = self._request("POST", "/api/app/data-packages/redeem", {
+                "package_id": "1gb", "redemption_id": "stable-request-1",
+            }, token="bad-token")
+            self.assertEqual(status, 401)
+            self.assertEqual(data["error"], "unauthorized")
+
+        self.assertEqual(received, [(
+            "redeem_data_package", 735,
+            {"package_id": "1gb", "redemption_id": "stable-request-1"},
+        )])
+
 
 class SyncAppTaskWorkerTests(unittest.TestCase):
     def _application(self):

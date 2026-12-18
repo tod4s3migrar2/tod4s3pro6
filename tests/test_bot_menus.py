@@ -119,26 +119,40 @@ def test_premium_plan_screen_is_separate_from_referrals_and_data_packages(
     ]
 
     packages = bot.data_packages_text(user_id)
-    assert "500 MB — 5$" in packages
-    assert "20 GB — 200$" in packages
+    normalized_packages = " ".join(packages.replace("┃", " ").split())
+    for offer in ("100 MB — 1 referido", "200 MB — 2 referidos", "300 MB — 3 referidos",
+                  "400 MB — 4 referidos", "1 GB — 5 referidos", "2 GB — 6 referidos",
+                  "3 GB — 8 referidos", "5 GB — 10 referidos", "10 GB — 15 referidos"):
+        assert offer in normalized_packages
+    assert "aporta 1 referido para canjear" in normalized_packages
     package_callbacks = [
         button.callback_data
         for row in bot.data_packages_keyboard(user_id).inline_keyboard
         for button in row
     ]
     assert [item for item in package_callbacks if item and item.startswith("data_package:select:")] == [
-        "data_package:select:500mb",
+        "data_package:select:100mb",
+        "data_package:select:200mb",
+        "data_package:select:300mb",
+        "data_package:select:400mb",
         "data_package:select:1gb",
         "data_package:select:2gb",
         "data_package:select:3gb",
         "data_package:select:5gb",
-        "data_package:select:20gb",
+        "data_package:select:10gb",
     ]
 
     referrals = bot.referrals_text(user_id, "jk_bot")
     assert "<code>https://t.me/jk_bot?start=ref_456</code>" in referrals
-    assert "500 MB" not in referrals
+    normalized_referrals = " ".join(referrals.replace("┃", " ").split())
+    assert "aporta 1 referido para paquetes de datos" in normalized_referrals
     assert "Premium" not in referrals
+    referral_callbacks = [
+        button.callback_data
+        for row in bot.referrals_keyboard(user_id, "jk_bot").inline_keyboard
+        for button in row
+    ]
+    assert "data_packages:open" in referral_callbacks
 
 
 def test_download_menu_keeps_source_callbacks_and_explains_todus_delivery():

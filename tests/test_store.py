@@ -404,6 +404,76 @@ def test_premium_receipt_notification_uses_premium_review_callbacks(monkeypatch,
     assert callbacks == [f"admin:premium:approve:{order['id']}", f"admin:premium:reject:{order['id']}"]
 
 
+def test_store_initial_admin_notification_has_open_order_button(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    monkeypatch.setattr(bot, "store_admin_ids", lambda: [999])
+    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía", 250, 0)
+    order = bot.store_create_cash_order(321, product_id, "Luis Cliente", "luis")
+    mock_bot = SimpleNamespace(send_message=AsyncMock(), copy_message=AsyncMock())
+
+    asyncio.run(bot.notify_store_admins(mock_bot, order))
+
+    sent = mock_bot.send_message.await_args.kwargs
+    callbacks = [button.callback_data for button in _buttons(sent["reply_markup"])]
+    assert callbacks == [f"admin:store:open:{order['id']}"]
+    assert "Luis Cliente" in sent["text"]
+
+
+def test_opening_pending_order_shows_status_refresh_without_premature_delivery(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía", 250, 0)
+    order = bot.store_create_cash_order(321, product_id, "Luis Cliente", "luis")
+    monkeypatch.setattr(bot, "is_private_update", lambda _update: True)
+    monkeypatch.setattr(bot, "is_user_blocked", lambda _user_id: False)
+    monkeypatch.setattr(bot, "register_user", lambda _user: None)
+    monkeypatch.setattr(bot, "is_admin", lambda user_id: user_id == 999)
+    monkeypatch.setattr(bot, "is_owner", lambda user_id: user_id == 999)
+    monkeypatch.setattr(bot, "store_order", lambda _order_id: order)
+    edit_message = AsyncMock()
+    monkeypatch.setattr(bot, "edit_query_message_text", edit_message)
+
+    query = SimpleNamespace(
+        data=f"admin:store:open:{order['id']}", answer=AsyncMock(),
+        message=SimpleNamespace(),
+    )
+    update = SimpleNamespace(
+        callback_query=query,
+        effective_user=SimpleNamespace(id=999),
+        effective_chat=SimpleNamespace(type="private"),
+    )
+    context = SimpleNamespace(user_data={}, application=SimpleNamespace(bot_data={}))
+
+    asyncio.run(bot.button_callback(update, context))
+
+    callbacks = [button.callback_data for button in _buttons(edit_message.await_args.kwargs["reply_markup"])]
+    assert f"admin:store:open:{order['id']}" in callbacks
+    assert not any("approve" in callback for callback in callbacks)
+    assert "Luis Cliente" in " ".join(edit_message.await_args.args[1].split())
+
+
+def test_archiving_recent_orders_hides_only_closed_orders_and_preserves_ledger(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía", 250, 0)
+    completed = bot.store_create_cash_order(321, product_id, "Ana Compradora", "ana")
+    pending = bot.store_create_cash_order(654, product_id, "Luis Comprador", "luis")
+    completed = bot.store_update_order(completed["id"], status="delivered")
+    points_before = bot.purchase_points_stats(321)
+
+    visible_before = bot.store_admin_orders_text()
+    assert all(word in visible_before for word in ("Ana", "Compradora"))
+    assert all(word in visible_before for word in ("Luis", "Comprador"))
+    archived, open_count = bot.store_archive_recent_orders()
+    visible_after = bot.store_admin_orders_text()
+
+    assert archived == 1
+    assert open_count == 1
+    assert not all(word in visible_after for word in ("Ana", "Compradora"))
+    assert all(word in visible_after for word in ("Luis", "Comprador"))
+    assert bot.store_order(completed["id"])["status"] == "delivered"
+    assert bot.store_order(pending["id"])["status"] == "awaiting_method"
+    assert bot.purchase_points_stats(321) == points_before
+
+
 def test_main_and_full_menu_replace_help_button_with_store():
     main = [button for button in _buttons(bot.main_keyboard(456))]
     full = [button for button in _buttons(bot.all_menu_keyboard())]

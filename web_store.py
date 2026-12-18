@@ -22,6 +22,7 @@ from app_config import public_site_origin
 import sync_api
 import todus_s3_storage
 import ai_auth
+import admin_api
 from sync_api import consume_pairing_code, deliveries_for_token, revoke_token
 from todus_s3_storage import delete_from_todus_s3
 
@@ -871,6 +872,19 @@ def _dispatch_app_task(token: str, action: str, payload: dict) -> tuple[dict, in
         payload = {"task_id": task_id.strip()}
     elif action == "clear_cloud":
         payload = {}
+    elif action == "redeem_data_package":
+        if set(payload) - {"package_id", "redemption_id"}:
+            return {"ok": False, "error": "unexpected_data_package_field"}, 400
+        package_id = payload.get("package_id")
+        redemption_id = payload.get("redemption_id")
+        if not isinstance(package_id, str) or package_id not in {
+            "100mb", "200mb", "300mb", "400mb", "1gb", "2gb", "3gb", "5gb", "10gb",
+        }:
+            return {"ok": False, "error": "invalid_data_package"}, 400
+        if (not isinstance(redemption_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", redemption_id)):
+            return {"ok": False, "error": "invalid_request_id"}, 400
+        payload = {"package_id": package_id, "redemption_id": redemption_id}
     elif action != "list":
         return {"ok": False, "error": "invalid_action"}, 400
     with _APP_TASK_BRIDGE_LOCK:
@@ -1188,6 +1202,16 @@ class StoreHandler(SimpleHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         parsed = urlsplit(unquote(self.path))
         path = parsed.path
+        if path in {"/api/admin/me", "/api/admin/section"}:
+            authorization = self.headers.get("Authorization", "")
+            token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+            if path == "/api/admin/me":
+                payload, status = admin_api.me(token)
+            else:
+                name = parse_qs(parsed.query).get("name", [""])[0]
+                payload, status = admin_api.get_section(token, name)
+            self._json_response(payload, status)
+            return
         if path == "/api/app/store/catalog":
             authorization = self.headers.get("Authorization", "")
             token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
@@ -1404,6 +1428,7 @@ class StoreHandler(SimpleHTTPRequestHandler):
             if isinstance(remaining, bool) or not isinstance(remaining, int) or remaining < 0:
                 remaining = None
             payload = {
+                "user_id": user_id,
                 "premium": profile["premium"],
                 "plan": profile["plan"],
                 "expires": expires[:32],
@@ -1415,11 +1440,28 @@ class StoreHandler(SimpleHTTPRequestHandler):
                     payload["store_balance"] = max(0, int(_STORE_BALANCE(user_id)))
                 except Exception:
                     payload["store_balance"] = 0
-            for key in ("referrals", "referral_earned", "referral_spent",
+            for key in ("referrals", "referral_earned", "referral_spent", "data_package_credits",
+                        "data_bonus_remaining_bytes",
                         "purchase_points_balance", "purchase_points_earned", "purchase_points_spent"):
                 value = profile.get(key)
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                     payload[key] = value
+            package_specs = (
+                ("100mb", "100 MB", 100 * 1024 ** 2, 1),
+                ("200mb", "200 MB", 200 * 1024 ** 2, 2),
+                ("300mb", "300 MB", 300 * 1024 ** 2, 3),
+                ("400mb", "400 MB", 400 * 1024 ** 2, 4),
+                ("1gb", "1 GB", 1024 ** 3, 5),
+                ("2gb", "2 GB", 2 * 1024 ** 3, 6),
+                ("3gb", "3 GB", 3 * 1024 ** 3, 8),
+                ("5gb", "5 GB", 5 * 1024 ** 3, 10),
+                ("10gb", "10 GB", 10 * 1024 ** 3, 15),
+            )
+            payload["data_packages"] = [
+                {"id": package_id, "name": name, "bytes": size_bytes,
+                 "referrals": referral_cost}
+                for package_id, name, size_bytes, referral_cost in package_specs
+            ]
             if _REFERRAL_LINK_CHECKER is not None:
                 try:
                     referral_url = str(_REFERRAL_LINK_CHECKER(user_id) or "")
@@ -1538,8 +1580,10 @@ class StoreHandler(SimpleHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         parsed = urlsplit(unquote(self.path))
         if parsed.path not in {
+            "/api/admin/pair", "/api/admin/logout", "/api/admin/action",
             "/api/app/pair", "/api/app/revoke", "/api/app/deliveries/delete",
-            "/api/app/download", "/api/app/tasks/cancel", "/api/app/cloud/clear",
+            "/api/app/download", "/api/app/data-packages/redeem",
+            "/api/app/tasks/cancel", "/api/app/cloud/clear",
             "/api/app/premium/claim", "/api/app/support", "/api/app/ai/chat", "/api/app/ai/chat/stream",
             "/api/app/store/order", "/api/app/store/redeem",
             "/api/app/nikudaria/agent",
@@ -1564,6 +1608,27 @@ class StoreHandler(SimpleHTTPRequestHandler):
                 raise ValueError("invalid_body")
         except (ValueError, TypeError, json.JSONDecodeError):
             self._json_response({"ok": False, "error": "invalid_body"}, 400)
+            return
+        if parsed.path == "/api/admin/pair":
+            client = self.client_address[0] if self.client_address else "unknown"
+            payload, status = admin_api.exchange_pairing_code(
+                body.get("code", ""), body.get("device_id", ""), client,
+            )
+            self._json_response(payload, status)
+            return
+        if parsed.path == "/api/admin/logout":
+            authorization = self.headers.get("Authorization", "")
+            token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+            payload, status = admin_api.logout(token)
+            self._json_response(payload, status)
+            return
+        if parsed.path == "/api/admin/action":
+            authorization = self.headers.get("Authorization", "")
+            token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+            payload, status = admin_api.execute_action(
+                token, body.get("id", ""), body.get("args", {}),
+            )
+            self._json_response(payload, status)
             return
         if parsed.path == "/api/app/pair":
             code = body.get("code", "")
@@ -1970,6 +2035,10 @@ class StoreHandler(SimpleHTTPRequestHandler):
             return
         if parsed.path == "/api/app/download":
             payload, status = _dispatch_app_task(token, "enqueue", body)
+            self._json_response(payload, status)
+            return
+        if parsed.path == "/api/app/data-packages/redeem":
+            payload, status = _dispatch_app_task(token, "redeem_data_package", body)
             self._json_response(payload, status)
             return
         if parsed.path == "/api/app/tasks/cancel":

@@ -1,0 +1,7 @@
+<resources>
+    <color name="admin_night">#101525</color>
+    <color name="admin_surface">#192238</color>
+    <color name="admin_indigo">#7D6BFF</color>
+    <color name="admin_gold">#E7BD70</color>
+    <color name="admin_ink">#F5F6FB</color>
+</resources>

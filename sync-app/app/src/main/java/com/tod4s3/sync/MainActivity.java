@@ -124,6 +124,9 @@ public final class MainActivity extends ComponentActivity {
     private static final String PREF_TODUS_TOKEN = "todus_token_enc";
     private static final String PREF_TODUS_PIN_REQUESTED = "todus_pin_requested";
     private static final String PREF_SELECTED_PLAN = "selected_plan";
+    private static final String PREF_DATA_PACKAGE_REDEMPTION_ID = "data_package_redemption_id_v1";
+    private static final String PREF_DATA_PACKAGE_REDEMPTION_KEY = "data_package_redemption_key_v1";
+    private static final String PREF_DATA_PACKAGE_REDEMPTION_OWNER = "data_package_redemption_owner_v1";
     private static final String PREF_DOWNLOAD_HISTORY = "download_history_v1";
     private static final String PREF_DIRECT_LINK_TASKS = "direct_link_tasks_v1";
     private static final String PREF_TODUS_DOWNLOAD_TASKS = "todus_download_tasks_v1";
@@ -292,6 +295,11 @@ public final class MainActivity extends ComponentActivity {
     private int referralCount;
     private int referralEarned;
     private int referralSpent;
+    private int dataPackageCredits;
+    private long dataBonusRemainingBytes;
+    private JSONArray referralDataPackages = new JSONArray();
+    private long profileUserId;
+    private String profileIdentityToken = "";
     private int purchasePoints;
     private volatile boolean appBanned;
     private boolean bannedScreenVisible;
@@ -2035,6 +2043,14 @@ public final class MainActivity extends ComponentActivity {
         free.setPadding(dp(15), dp(14), dp(15), dp(14));
         page.addView(free, margin(0, 14, 0, 14));
 
+        if (token != null && !token.isEmpty()) {
+            Button dataPackages = secondaryButton("Paquetes de datos por referidos");
+            dataPackages.setOnClickListener(v -> {
+                showDataPackagesStep(true);
+                refreshAccountProfile();
+            });
+            page.addView(dataPackages, margin(0, 0, 0, 14));
+        }
         page.addView(text("Planes Premium", 19, true), margin(0, 2, 0, 3));
         page.addView(bodyText("Descargas ilimitadas mientras el plan esté activo."), margin(0, 0, 0, 9));
         page.addView(bodyText("Premium también incluye cola prioritaria, reintentos automáticos y hasta 3 descargas en paralelo."), margin(0, 0, 0, 9));
@@ -2060,6 +2076,135 @@ public final class MainActivity extends ComponentActivity {
         showPage(page, animated);
         animatePlanSections(page);
         if (token != null && !token.isEmpty()) refreshAccountProfile();
+    }
+
+    private void showDataPackagesStep(boolean animated) {
+        showingPlansPage = false;
+        LinearLayout page = createStepPage(0, "Paquetes por referidos", "Canjea referidos válidos por cuota adicional.");
+        page.setTag("tod4s3_data_packages");
+        Button back = secondaryButton("Volver a planes y ofertas");
+        back.setOnClickListener(v -> showPlansStep(true));
+        page.addView(back, margin(0, 10, 0, 12));
+
+        if (token == null || token.isEmpty()) {
+            page.addView(bodyText("Vincula tu cuenta con el bot de Telegram para consultar tus referidos y canjear paquetes."), margin(0, 0, 0, 10));
+            Button linkAccount = primaryButton("Vincular cuenta");
+            linkAccount.setOnClickListener(v -> showBotStep(true));
+            page.addView(linkAccount, margin(0, 0, 0, 12));
+            showPage(page, animated);
+            return;
+        }
+
+        LinearLayout balanceCard = card();
+        balanceCard.setPadding(dp(15), dp(14), dp(15), dp(14));
+        balanceCard.addView(text("Referidos disponibles para canjear", 17, true));
+        balanceCard.addView(bodyText(dataPackageCredits + (dataPackageCredits == 1 ? " referido válido disponible" : " referidos válidos disponibles")), margin(0, 5, 0, 0));
+        balanceCard.addView(bodyText("Cuota extra vigente: " + formatBytes(dataBonusRemainingBytes)), margin(0, 4, 0, 0));
+        page.addView(balanceCard, margin(0, 0, 0, 12));
+
+        JSONArray packages = referralDataPackages == null ? new JSONArray() : referralDataPackages;
+        if (packages.length() == 0) {
+            String[] ids = {"100mb", "200mb", "300mb", "400mb", "1gb", "2gb", "3gb", "5gb", "10gb"};
+            String[] labels = {"100 MB", "200 MB", "300 MB", "400 MB", "1 GB", "2 GB", "3 GB", "5 GB", "10 GB"};
+            long[] sizes = {100L, 200L, 300L, 400L, 1024L, 2L * 1024L, 3L * 1024L, 5L * 1024L, 10L * 1024L};
+            int[] costs = {1, 2, 3, 4, 5, 6, 8, 10, 15};
+            for (int i = 0; i < ids.length; i++) {
+                JSONObject item = new JSONObject();
+                try {
+                    item.put("id", ids[i]);
+                    item.put("name", labels[i]);
+                    item.put("bytes", sizes[i] * 1024L * 1024L);
+                    item.put("referrals", costs[i]);
+                    packages.put(item);
+                } catch (Exception ignored) { }
+            }
+        }
+        for (int i = 0; i < packages.length(); i++) {
+            JSONObject item = packages.optJSONObject(i);
+            if (item == null) continue;
+            String id = item.optString("id", "").trim();
+            String name = item.optString("name", "").trim();
+            long bytes = Math.max(0L, item.optLong("bytes", 0L));
+            int referrals = Math.max(0, item.optInt("referrals", 0));
+            if (id.isEmpty() || name.isEmpty() || bytes <= 0L || referrals <= 0) continue;
+            LinearLayout itemCard = card();
+            itemCard.setPadding(dp(14), dp(13), dp(14), dp(13));
+            TextView title = text(name, 17, true);
+            title.setTextColor(Color.rgb(255, 211, 107));
+            itemCard.addView(title);
+            itemCard.addView(bodyText(formatBytes(bytes) + " de cuota adicional · requiere " + referrals
+                    + (referrals == 1 ? " referido válido" : " referidos válidos")), margin(0, 4, 0, 0));
+            Button redeem = primaryButton("Canjear " + name);
+            boolean enoughReferrals = dataPackageCredits >= referrals;
+            if (!enoughReferrals) {
+                redeem.setEnabled(false);
+                redeem.setAlpha(0.55f);
+                redeem.setText("Faltan " + (referrals - dataPackageCredits) + " referidos");
+            }
+            redeem.setOnClickListener(v -> redeemReferralDataPackage(id, name));
+            itemCard.addView(redeem, margin(0, 10, 0, 0));
+            page.addView(itemCard, margin(0, 0, 0, 9));
+        }
+        page.addView(bodyText("Cada referido válido cuenta una sola vez y aporta un referido para canjear. Este catálogo no utiliza puntos de compra ni saldo monetario."), margin(0, 5, 0, 12));
+        showPage(page, animated);
+    }
+
+    private void redeemReferralDataPackage(String packageId, String packageName) {
+        final String current = token;
+        if (current == null || current.isEmpty()) {
+            showBotStep(true);
+            return;
+        }
+        if (profileUserId <= 0L || !current.equals(profileIdentityToken)) {
+            Toast.makeText(this, "Actualizando tus referidos antes de preparar el canje…", Toast.LENGTH_SHORT).show();
+            refreshAccountProfile();
+            return;
+        }
+        String redemptionOwner = Long.toString(profileUserId);
+        String pendingPackage = prefs.getString(PREF_DATA_PACKAGE_REDEMPTION_KEY, "");
+        String redemptionId = prefs.getString(PREF_DATA_PACKAGE_REDEMPTION_ID, "");
+        String pendingOwner = prefs.getString(PREF_DATA_PACKAGE_REDEMPTION_OWNER, "");
+        if (!packageId.equals(pendingPackage) || redemptionId.isEmpty() || !redemptionOwner.equals(pendingOwner)) {
+            redemptionId = java.util.UUID.randomUUID().toString();
+            prefs.edit().putString(PREF_DATA_PACKAGE_REDEMPTION_KEY, packageId)
+                    .putString(PREF_DATA_PACKAGE_REDEMPTION_ID, redemptionId)
+                    .putString(PREF_DATA_PACKAGE_REDEMPTION_OWNER, redemptionOwner).apply();
+        }
+        final String requestId = redemptionId;
+        final JSONObject body = new JSONObject();
+        try {
+            body.put("package_id", packageId);
+            body.put("redemption_id", requestId);
+        } catch (Exception e) {
+            Toast.makeText(this, "No se pudo preparar el canje", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "Procesando " + packageName + "…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                JSONObject result = request("POST", "/api/app/data-packages/redeem", body.toString(), current);
+                runOnUiThread(() -> {
+                    if (!current.equals(token)) return;
+                    dataPackageCredits = Math.max(0, result.optInt("data_package_credits", dataPackageCredits));
+                    dataBonusRemainingBytes = Math.max(0L, result.optLong("data_bonus_remaining_bytes", dataBonusRemainingBytes));
+                    if (requestId.equals(prefs.getString(PREF_DATA_PACKAGE_REDEMPTION_ID, ""))) {
+                        prefs.edit().remove(PREF_DATA_PACKAGE_REDEMPTION_ID)
+                                .remove(PREF_DATA_PACKAGE_REDEMPTION_KEY)
+                                .remove(PREF_DATA_PACKAGE_REDEMPTION_OWNER).apply();
+                    }
+                    Toast.makeText(this, result.optBoolean("duplicate", false)
+                            ? "Este canje ya estaba aplicado" : "Paquete canjeado correctamente", Toast.LENGTH_LONG).show();
+                    if (currentPage != null && "tod4s3_data_packages".equals(currentPage.getTag())) {
+                        showDataPackagesStep(false);
+                    }
+                    refreshAccountProfile();
+                });
+            } catch (Exception e) {
+                String message = e.getMessage() == null ? "No se pudo completar el canje" : e.getMessage();
+                runOnUiThread(() -> Toast.makeText(this, message.contains("insufficient_referral_credits")
+                        ? "Todavía no tienes suficientes referidos válidos" : "Canje pendiente; vuelve a intentarlo con conexión estable", Toast.LENGTH_LONG).show());
+            }
+        }, "data-package-redemption").start();
     }
 
     private void addPaymentCopyRow(LinearLayout parent, String label, String value) {
@@ -4765,6 +4910,10 @@ public final class MainActivity extends ComponentActivity {
 
         addDrawerSectionHeader(rows, "Planes Premium");
         addDrawerRow(rows, null, "", "Planes y ofertas", "Ver opciones y precios", () -> showPlansStep(true));
+        if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Paquetes de datos", "Canjear referidos por cuota extra", () -> {
+            showDataPackagesStep(true);
+            refreshAccountProfile();
+        });
         addDrawerSectionHeader(rows, "Tienda del administrador");
         if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Tienda", "Publicaciones del administrador", () -> showStoreStep(true));
         if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Enlace de referidos", "Copiar o compartir tu enlace", this::showReferralLink);
@@ -8429,6 +8578,11 @@ public final class MainActivity extends ComponentActivity {
                 int newReferralCount = Math.max(0, profile.optInt("referrals", 0));
                 int newReferralEarned = Math.max(0, profile.optInt("referral_earned", 0));
                 int newReferralSpent = Math.max(0, profile.optInt("referral_spent", 0));
+                int newDataPackageCredits = Math.max(0, profile.optInt("data_package_credits", 0));
+                long newProfileUserId = Math.max(0L, profile.optLong("user_id", 0L));
+                long newDataBonusRemainingBytes = Math.max(0L, profile.optLong("data_bonus_remaining_bytes", 0L));
+                JSONArray profilePackages = profile.optJSONArray("data_packages");
+                final JSONArray newReferralDataPackages = profilePackages == null ? new JSONArray() : profilePackages;
                 int newPurchasePoints = Math.max(0, profile.optInt("purchase_points_balance", 0));
                 String newReferralLink = profile.optString("referral_link", "").trim();
                 JSONObject quota = profile.optJSONObject("quota");
@@ -8462,6 +8616,11 @@ public final class MainActivity extends ComponentActivity {
                     referralCount = newReferralCount;
                     referralEarned = newReferralEarned;
                     referralSpent = newReferralSpent;
+                    dataPackageCredits = newDataPackageCredits;
+                    profileUserId = newProfileUserId;
+                    profileIdentityToken = newProfileUserId > 0L ? current : "";
+                    dataBonusRemainingBytes = newDataBonusRemainingBytes;
+                    referralDataPackages = newReferralDataPackages;
                     purchasePoints = newPurchasePoints;
                     cachedStorePurchasePoints = newPurchasePoints;
                     referralLink = newReferralLink;
@@ -8478,6 +8637,9 @@ public final class MainActivity extends ComponentActivity {
                     if (planStatus != null) planStatus.setText(accountPlanStatusText());
                     updateDashboardPlanCard();
                     updateFreeQuotaPanel();
+                    if (currentPage != null && "tod4s3_data_packages".equals(currentPage.getTag())) {
+                        showDataPackagesStep(false);
+                    }
                     if (accessRestored) {
                         showUnbannedScreen();
                     } else if (entitlementChanged && showingPlansPage) {

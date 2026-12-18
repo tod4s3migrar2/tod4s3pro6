@@ -1128,3 +1128,27 @@ def app_support_message_by_id(ticket_id: str) -> dict[str, Any] | None:
             if isinstance(ticket, dict) and str(ticket.get("id", "")).upper() == ticket_id:
                 return copy.deepcopy(ticket)
     return None
+
+
+def record_app_support_reply(ticket_id: str, admin_id: int, message: str) -> bool:
+    """Persist an admin reply after Telegram accepted the outgoing message."""
+    ticket_id = str(ticket_id or "").strip().upper()
+    text = "".join(char for char in str(message or "")
+                   if char in "\n\t" or ord(char) >= 32 and ord(char) != 127).strip()
+    if not ticket_id or not text or len(text) > 2000 or int(admin_id) <= 0:
+        raise ValueError("invalid_support_reply")
+    with _LOCK:
+        state = _read()
+        tickets = state.get("app_support_messages", [])
+        if not isinstance(tickets, list):
+            return False
+        for ticket in tickets:
+            if not isinstance(ticket, dict) or str(ticket.get("id", "")).upper() != ticket_id:
+                continue
+            ticket["admin_reply"] = text
+            ticket["replied_by"] = int(admin_id)
+            ticket["replied_at"] = int(time.time())
+            ticket["status"] = "answered"
+            _write(state)
+            return True
+    return False

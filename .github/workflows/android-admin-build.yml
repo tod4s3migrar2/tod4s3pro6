@@ -1,0 +1,140 @@
+name: Build and publish Tod4S3 Admin APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Restore private Admin signing key
+        env:
+          ADMIN_KEYSTORE_BASE64: ${{ secrets.ADMIN_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ADMIN_KEYSTORE_BASE64:-}" ]]; then
+            echo "Missing ADMIN_KEYSTORE_BASE64 repository secret." >&2
+            exit 1
+          fi
+          printf '%s' "$ADMIN_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/tod4s3-admin.jks"
+          chmod 600 "$RUNNER_TEMP/tod4s3-admin.jks"
+          test -s "$RUNNER_TEMP/tod4s3-admin.jks"
+
+      - name: Validate Admin signing inputs
+        env:
+          ADMIN_STORE_PASSWORD: ${{ secrets.ADMIN_STORE_PASSWORD }}
+          ADMIN_KEY_ALIAS: ${{ secrets.ADMIN_KEY_ALIAS }}
+          ADMIN_KEY_PASSWORD: ${{ secrets.ADMIN_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in ADMIN_STORE_PASSWORD ADMIN_KEY_ALIAS ADMIN_KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "Missing required repository secret: $name" >&2
+              exit 1
+            fi
+          done
+
+      - name: Build signed Admin APK
+        working-directory: sync-app
+        env:
+          ADMIN_KEYSTORE_PATH: ${{ runner.temp }}/tod4s3-admin.jks
+          ADMIN_STORE_PASSWORD: ${{ secrets.ADMIN_STORE_PASSWORD }}
+          ADMIN_KEY_ALIAS: ${{ secrets.ADMIN_KEY_ALIAS }}
+          ADMIN_KEY_PASSWORD: ${{ secrets.ADMIN_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon :admin-app:assembleRelease
+
+      - name: Verify identity and signature, keep Sync untouched
+        shell: bash
+        env:
+          ADMIN_STORE_PASSWORD: ${{ secrets.ADMIN_STORE_PASSWORD }}
+          ADMIN_KEY_ALIAS: ${{ secrets.ADMIN_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          aapt="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          built_apk="sync-app/admin-app/build/outputs/apk/release/admin-app-release.apk"
+          test -s "$built_apk"
+          info="$("$aapt" dump badging "$built_apk" | head -n 1)"
+          [[ "$info" == *"package: name='com.tod4s3.admin'"* ]] || {
+            echo "Admin APK has an unexpected package name." >&2
+            exit 1
+          }
+          read -r version_code version_name < <(python3 - "$info" <<'PY'
+          import re,sys
+          line=sys.argv[1]
+          code=re.search(r"versionCode='(\d+)'", line)
+          name=re.search(r"versionName='([^']+)'", line)
+          if not code or not name:
+              raise SystemExit("Could not read Admin APK version metadata")
+          print(code.group(1), name.group(1))
+          PY
+          )
+          apk_file="Tod4S3-Admin-v${version_name}.apk"
+          cp "$built_apk" "$apk_file"
+          "$apksigner" verify --verbose "$apk_file"
+          expected_cert="$(keytool -list -v -keystore "$RUNNER_TEMP/tod4s3-admin.jks" -storepass "$ADMIN_STORE_PASSWORD" -alias "$ADMIN_KEY_ALIAS" 2>/dev/null | sed -n 's/.*SHA256: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          actual_cert="$("$apksigner" verify --print-certs "$apk_file" | sed -n 's/.*SHA-256 digest: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if [[ -z "$expected_cert" || "$expected_cert" != "$actual_cert" ]]; then
+            echo "Admin APK signing certificate verification failed." >&2
+            exit 1
+          fi
+          sync_cert="$(keytool -list -v -keystore debug -storepass android -alias androiddebugkey 2>/dev/null | sed -n 's/.*SHA256: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if [[ -n "$sync_cert" && "$sync_cert" == "$actual_cert" ]]; then
+            echo "Admin must not reuse the public Sync/debug signing key." >&2
+            exit 1
+          fi
+          for candidate in Tod4S3-Admin-v*.apk; do
+            [[ -f "$candidate" ]] || continue
+            [[ "$candidate" == "$apk_file" ]] && continue
+            old_package="$("$aapt" dump badging "$candidate" 2>/dev/null | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" | head -n 1 || true)"
+            [[ "$old_package" == "com.tod4s3.admin" ]] || continue
+            old_cert="$("$apksigner" verify --print-certs "$candidate" 2>/dev/null | sed -n 's/.*SHA-256 digest: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]' || true)"
+            if [[ -z "$old_cert" || "$old_cert" != "$actual_cert" ]]; then
+              echo "Refusing to replace an Admin APK signed by a different key." >&2
+              exit 1
+            fi
+            rm -f -- "$candidate"
+          done
+          echo "Verified $apk_file (package com.tod4s3.admin, version $version_name, SHA-256 $(sha256sum "$apk_file" | awk '{print $1}'))."
+
+      - name: Upload verified Admin APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tod4S3-Admin-APK
+          path: Tod4S3-Admin-v*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish Admin APK to the authorized repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- 'Tod4S3-Admin-v*.apk'
+          if git diff --cached --quiet; then
+            echo "Admin APK is already current."
+          else
+            git commit -m "Publish Tod4S3 Admin APK"
+            git push
+          fi

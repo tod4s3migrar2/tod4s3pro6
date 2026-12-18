@@ -86,9 +86,11 @@ Las tareas de usuarios VIP reciben prioridad en la cola, conservando el orden FI
 
 ## Saldo y referidos
 
-Cada usuario recibe **600 MB de cuota gratis cada 24 horas** y **5$ de saldo virtual**. Cada referido válido añade 5$ al saldo del invitador, una sola vez. La compra de paquetes de datos con saldo ya no está disponible; el menú del bot permite consultar la cuota y ver los planes Premium.
+Cada usuario recibe **600 MB de cuota gratis por periodo móvil de 24 horas** y **5$ de saldo virtual**. Los 600 MB son una cuota agregada de transferencias gratuitas en el bot, no un máximo universal por archivo: una transferencia se acepta solo si su tamaño cabe en la cuota disponible, incluidas las reservas de otras tareas y los bonos de datos vigentes. `MAX_FILE_SIZE_MIB=0` no impone un límite artificial independiente. Las descargas directas de enlaces que la APK guarda localmente no pasan por el servicio cloud del bot y no consumen esta cuota.
 
-El saldo de referidos se conserva para consulta y canjes habilitados en la Tienda. Los roles y planes asignados por un administrador siguen gestionándose de forma independiente de la cuota gratuita.
+Cada persona referida válida cuenta una sola vez y aporta **un referido para canjear paquetes**. Los niveles son **100 MB por 1 referido, 200 MB por 2, 300 MB por 3, 400 MB por 4, 1 GB por 5, 2 GB por 6, 3 GB por 8, 5 GB por 10 y 10 GB por 15**. Se pueden canjear desde la sección de referidos del bot o desde Tod4S3 Sync. El canje usa únicamente referidos: no descuenta puntos de compra ni saldo monetario. Los bonos de datos no vencen y se descuentan después de consumir la cuota gratis vigente. El endpoint de Sync valida costos y tamaños en el servidor y usa identificadores de solicitud idempotentes por cuenta para que un reintento de red no descuente dos veces.
+
+Los roles y planes Premium asignados por un administrador siguen gestionándose de forma independiente de la cuota gratuita.
 
 ## Tienda y entregas de Tod4S3 Sync
 

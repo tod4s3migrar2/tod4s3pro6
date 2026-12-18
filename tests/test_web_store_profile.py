@@ -39,11 +39,23 @@ def test_profile_endpoint_exposes_authoritative_premium_state(monkeypatch):
         with urlopen(request, timeout=3) as response:
             assert response.status == 200
             assert json.loads(response.read()) == {
+                "user_id": 4242,
                 "premium": True,
                 "plan": "premium",
                 "expires": "31/12/2026",
                 "days_remaining": 61,
                 "premium_verified": False,
+                "data_packages": [
+                    {"id": "100mb", "name": "100 MB", "bytes": 100 * 1024 ** 2, "referrals": 1},
+                    {"id": "200mb", "name": "200 MB", "bytes": 200 * 1024 ** 2, "referrals": 2},
+                    {"id": "300mb", "name": "300 MB", "bytes": 300 * 1024 ** 2, "referrals": 3},
+                    {"id": "400mb", "name": "400 MB", "bytes": 400 * 1024 ** 2, "referrals": 4},
+                    {"id": "1gb", "name": "1 GB", "bytes": 1024 ** 3, "referrals": 5},
+                    {"id": "2gb", "name": "2 GB", "bytes": 2 * 1024 ** 3, "referrals": 6},
+                    {"id": "3gb", "name": "3 GB", "bytes": 3 * 1024 ** 3, "referrals": 8},
+                    {"id": "5gb", "name": "5 GB", "bytes": 5 * 1024 ** 3, "referrals": 10},
+                    {"id": "10gb", "name": "10 GB", "bytes": 10 * 1024 ** 3, "referrals": 15},
+                ],
             }
     finally:
         server.shutdown()
@@ -67,6 +79,9 @@ def test_profile_endpoint_exposes_validated_free_quota_metrics(monkeypatch):
             "expires": "",
             "expires_at": "",
             "days_remaining": None,
+            "data_package_credits": 7,
+            "data_bonus_remaining_bytes": 1234,
+            "data_packages": [{"id": "1gb", "name": "Manipulado", "bytes": 1, "referrals": 0}],
             "quota": {
                 "limit_bytes": 1024,
                 "used_bytes": 256,
@@ -92,7 +107,21 @@ def test_profile_endpoint_exposes_validated_free_quota_metrics(monkeypatch):
             "reset_in_seconds": 3600,
         }
         assert payload["premium"] is False
+        assert payload["user_id"] == 4242
         assert payload["premium_verified"] is False
+        assert payload["data_package_credits"] == 7
+        assert payload["data_bonus_remaining_bytes"] == 1234
+        assert payload["data_packages"] == [
+            {"id": "100mb", "name": "100 MB", "bytes": 100 * 1024 ** 2, "referrals": 1},
+            {"id": "200mb", "name": "200 MB", "bytes": 200 * 1024 ** 2, "referrals": 2},
+            {"id": "300mb", "name": "300 MB", "bytes": 300 * 1024 ** 2, "referrals": 3},
+            {"id": "400mb", "name": "400 MB", "bytes": 400 * 1024 ** 2, "referrals": 4},
+            {"id": "1gb", "name": "1 GB", "bytes": 1024 ** 3, "referrals": 5},
+            {"id": "2gb", "name": "2 GB", "bytes": 2 * 1024 ** 3, "referrals": 6},
+            {"id": "3gb", "name": "3 GB", "bytes": 3 * 1024 ** 3, "referrals": 8},
+            {"id": "5gb", "name": "5 GB", "bytes": 5 * 1024 ** 3, "referrals": 10},
+            {"id": "10gb", "name": "10 GB", "bytes": 10 * 1024 ** 3, "referrals": 15},
+        ]
     finally:
         server.shutdown()
         server.server_close()

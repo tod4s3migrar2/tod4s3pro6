@@ -16,6 +16,7 @@ import tempfile
 import textwrap
 import time
 import shutil
+import sys
 import unicodedata
 import uuid
 import zipfile
@@ -77,6 +78,7 @@ from task_queue import FairTaskQueue, TransferTask
 from app_config import ANDROID_UPDATE_MANIFEST_URL, public_site_url
 import sync_api
 import ai_auth
+import admin_api
 
 load_dotenv()
 
@@ -102,12 +104,15 @@ MIB = 1024 ** 2
 GIB = 1024 ** 3
 FREE_JOIN_QUOTA_BYTES = 600 * MIB
 DATA_PACKAGES = {
-    "500mb": {"name": "500 MB", "bytes": 500 * MIB, "price": 5},
-    "1gb": {"name": "1 GB", "bytes": GIB, "price": 10},
-    "2gb": {"name": "2 GB", "bytes": 2 * GIB, "price": 20},
-    "3gb": {"name": "3 GB", "bytes": 3 * GIB, "price": 30},
-    "5gb": {"name": "5 GB", "bytes": 5 * GIB, "price": 50},
-    "20gb": {"name": "20 GB", "bytes": 20 * GIB, "price": 200},
+    "100mb": {"name": "100 MB", "bytes": 100 * MIB, "referrals": 1},
+    "200mb": {"name": "200 MB", "bytes": 200 * MIB, "referrals": 2},
+    "300mb": {"name": "300 MB", "bytes": 300 * MIB, "referrals": 3},
+    "400mb": {"name": "400 MB", "bytes": 400 * MIB, "referrals": 4},
+    "1gb": {"name": "1 GB", "bytes": GIB, "referrals": 5},
+    "2gb": {"name": "2 GB", "bytes": 2 * GIB, "referrals": 6},
+    "3gb": {"name": "3 GB", "bytes": 3 * GIB, "referrals": 8},
+    "5gb": {"name": "5 GB", "bytes": 5 * GIB, "referrals": 10},
+    "10gb": {"name": "10 GB", "bytes": 10 * GIB, "referrals": 15},
 }
 BOT_API_DOWNLOAD_LIMIT = 20 * MIB
 
@@ -268,8 +273,8 @@ PLANS = {
     "free": {
         "name": "gratis",
         "display": "Plan Gratis",
-        "daily_bytes": GIB,
-        "daily_label": "1.00 GB/24h",
+        "daily_bytes": FREE_JOIN_QUOTA_BYTES,
+        "daily_label": "600 MB/24h",
         "badge": "🆓",
         "rank": 0,
         "storage_hours": LINK_EXPIRY_HOURS,
@@ -385,6 +390,7 @@ PROMO_CODES = {"PREMIUM100": 100, "BIENVENIDA25": 25}
 USAGE_DATA_FILE = os.getenv("USAGE_DATA_FILE", str(DATA_DIR / "daily_usage.json"))
 HISTORY_DATA_FILE = os.getenv("HISTORY_DATA_FILE", str(DATA_DIR / "task_history.json"))
 _HISTORY_LOCK = threading.RLock()
+_USERS_DATA_LOCK = threading.RLock()
 USERS_DATA_FILE = os.getenv("USERS_DATA_FILE", str(DATA_DIR / "users.json"))
 ADMIN_AUDIT_FILE = os.getenv("ADMIN_AUDIT_FILE", str(DATA_DIR / "admin_audit.json"))
 TODUS_USERS_FILE = os.getenv("TODUS_USERS_FILE", str(DATA_DIR / "todus_users.json"))
@@ -738,15 +744,57 @@ def _append_balance_movement(data: dict, user_id: int, delta: int, reason: str,
     return True
 
 
+def _referred_by_user_id(account: dict) -> int:
+    try:
+        return max(0, int(account.get("referred_by", 0) or 0))
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+def _ensure_data_referral_credit_state(users: dict, user_id: int) -> tuple[dict, int, bool]:
+    """Migra una sola vez los referidos históricos a créditos consumibles de paquetes."""
+    entry = users.get(str(user_id))
+    if not isinstance(entry, dict):
+        return {}, 0, False
+    valid_count = sum(
+        1 for account in users.values()
+        if isinstance(account, dict) and _referred_by_user_id(account) == int(user_id)
+    )
+    changed = False
+    try:
+        earned = max(0, int(entry.get("data_referral_credits_earned", valid_count)))
+    except (TypeError, ValueError):
+        earned = valid_count
+    try:
+        spent = max(0, int(entry.get("data_referral_credits_spent", 0)))
+    except (TypeError, ValueError):
+        spent = 0
+    if "data_referral_credits_earned" not in entry or entry.get("data_referral_credits_earned") != earned:
+        entry["data_referral_credits_earned"] = earned
+        changed = True
+    if "data_referral_credits_spent" not in entry or entry.get("data_referral_credits_spent") != spent:
+        entry["data_referral_credits_spent"] = spent
+        changed = True
+    return entry, max(0, earned - spent), changed
+
+
 def referral_stats(user_id: int) -> dict:
-    data = _load_json(USERS_DATA_FILE)
-    users = data.get("users", {}) if isinstance(data, dict) else {}
-    movements = data.get("balance_movements", {}) if isinstance(data, dict) else {}
-    count = sum(1 for account in users.values() if isinstance(account, dict)
-                and int(account.get("referred_by", 0) or 0) == int(user_id)) if isinstance(users, dict) else 0
-    rows = [m for m in movements.values() if isinstance(m, dict) and int(m.get("user_id", 0) or 0) == int(user_id)] if isinstance(movements, dict) else []
-    return {"valid": count, "earned": sum(max(0, int(m.get("delta", 0) or 0)) for m in rows),
-            "spent": sum(max(0, -int(m.get("delta", 0) or 0)) for m in rows), "movements": rows[-20:]}
+    with _USERS_DATA_LOCK:
+        data = _load_json(USERS_DATA_FILE)
+        users = data.get("users", {}) if isinstance(data, dict) else {}
+        movements = data.get("balance_movements", {}) if isinstance(data, dict) else {}
+        count = sum(1 for account in users.values() if isinstance(account, dict)
+                    and _referred_by_user_id(account) == int(user_id)) if isinstance(users, dict) else 0
+        credit_balance = 0
+        if isinstance(users, dict):
+            _, credit_balance, changed = _ensure_data_referral_credit_state(users, user_id)
+            if changed:
+                data["users"] = users
+                _save_json_checked(USERS_DATA_FILE, data)
+        rows = [m for m in movements.values() if isinstance(m, dict) and int(m.get("user_id", 0) or 0) == int(user_id)] if isinstance(movements, dict) else []
+        return {"valid": count, "earned": sum(max(0, int(m.get("delta", 0) or 0)) for m in rows),
+                "spent": sum(max(0, -int(m.get("delta", 0) or 0)) for m in rows),
+                "data_package_credits": credit_balance, "movements": rows[-20:]}
 
 
 def grant_user_balance(user_id: int, amount: int) -> tuple[bool, int]:
@@ -776,39 +824,61 @@ def grant_user_balance(user_id: int, amount: int) -> tuple[bool, int]:
         return False, 0
 
 
-def purchase_data_package(user_id: int, package_key: str) -> tuple[bool, str, int, int]:
-    """Charges referral balance and adds a non-expiring data package atomically."""
+def purchase_data_package(user_id: int, package_key: str,
+                          redemption_id: str | None = None) -> tuple[bool, str, int, int]:
+    """Canjea referidos por datos; el saldo monetario y los puntos no se tocan."""
     package = DATA_PACKAGES.get(package_key)
     if not package or user_id <= 0 or is_owner(user_id):
-        return False, "invalid", get_user_balance(user_id), get_remaining_quota(user_id)
+        return False, "invalid", referral_stats(user_id)["data_package_credits"], get_remaining_quota(user_id)
+    operation_id = str(redemption_id or uuid.uuid4().hex).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", operation_id):
+        return False, "invalid_request_id", referral_stats(user_id)["data_package_credits"], get_remaining_quota(user_id)
     try:
-        data = _load_json(USERS_DATA_FILE)
-        users = data.get("users", {})
-        if not isinstance(users, dict):
-            users = {}
-        entry = users.get(str(user_id), {})
-        if not isinstance(entry, dict):
-            entry = {}
-        _ensure_data_quota_fields(entry)
-        balance = max(0, int(entry.get("balance", REFERRAL_START_BALANCE)))
-        remaining = int(entry.get("free_quota_remaining_bytes", 0)) + int(entry.get("data_bonus_remaining_bytes", 0))
-        if balance < package["price"]:
-            return False, "insufficient", balance, remaining
-        entry["balance"] = balance - package["price"]
-        entry["data_bonus_remaining_bytes"] = int(entry.get("data_bonus_remaining_bytes", 0)) + package["bytes"]
-        entry["data_quota_remaining_bytes"] = remaining + package["bytes"]
-        entry["data_quota_total_bytes"] += package["bytes"]
-        entry["data_quota_packages_purchased"] = int(entry.get("data_quota_packages_purchased", 0)) + 1
-        entry["last_data_package"] = package_key
-        entry["last_data_package_at"] = datetime.now(timezone.utc).isoformat()
-        users[str(user_id)] = entry
-        data["users"] = users
-        _append_balance_movement(data, user_id, -int(package["price"]), f"paquete {package_key}")
-        _save_json(USERS_DATA_FILE, data)
-        return True, "ok", entry["balance"], entry["data_quota_remaining_bytes"]
+        with _USERS_DATA_LOCK:
+            data = _load_json(USERS_DATA_FILE)
+            users = data.get("users", {})
+            if not isinstance(users, dict):
+                users = {}
+            entry = users.get(str(user_id), {})
+            if not isinstance(entry, dict):
+                entry = {}
+            _ensure_data_quota_fields(entry)
+            _, credit_balance, _ = _ensure_data_referral_credit_state(users, user_id)
+            remaining = int(entry.get("free_quota_remaining_bytes", 0)) + int(entry.get("data_bonus_remaining_bytes", 0))
+            ledger = data.get("data_package_redemptions", {})
+            if not isinstance(ledger, dict):
+                ledger = {}
+            previous = ledger.get(operation_id)
+            if isinstance(previous, dict):
+                if int(previous.get("user_id", 0) or 0) == int(user_id) and previous.get("package_id") == package_key:
+                    return True, "duplicate", credit_balance, remaining
+                return False, "request_conflict", credit_balance, remaining
+            if credit_balance < package["referrals"]:
+                return False, "insufficient", credit_balance, remaining
+
+            entry["data_referral_credits_spent"] = int(entry.get("data_referral_credits_spent", 0)) + package["referrals"]
+            entry["data_bonus_remaining_bytes"] = int(entry.get("data_bonus_remaining_bytes", 0)) + package["bytes"]
+            entry["data_quota_remaining_bytes"] = remaining + package["bytes"]
+            entry["data_quota_total_bytes"] = int(entry.get("data_quota_total_bytes", FREE_JOIN_QUOTA_BYTES)) + package["bytes"]
+            entry["data_quota_packages_purchased"] = int(entry.get("data_quota_packages_purchased", 0)) + 1
+            entry["last_data_package"] = package_key
+            entry["last_data_package_at"] = datetime.now(timezone.utc).isoformat()
+            users[str(user_id)] = entry
+            data["users"] = users
+            ledger[operation_id] = {
+                "redemption_id": operation_id, "user_id": int(user_id),
+                "package_id": package_key, "credits_spent": package["referrals"],
+                "bytes_added": package["bytes"], "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if len(ledger) > 10000:
+                ledger = dict(list(ledger.items())[-10000:])
+            data["data_package_redemptions"] = ledger
+            if not _save_json_checked(USERS_DATA_FILE, data):
+                return False, "storage_error", credit_balance, remaining
+            return True, "ok", credit_balance - package["referrals"], entry["data_quota_remaining_bytes"]
     except (TypeError, ValueError, OSError) as exc:
-        log.error("No se pudo comprar paquete user=%s (%s)", user_id, type(exc).__name__)
-        return False, "storage_error", get_user_balance(user_id), get_remaining_quota(user_id)
+        log.error("No se pudo canjear paquete user=%s (%s)", user_id, type(exc).__name__)
+        return False, "storage_error", referral_stats(user_id)["data_package_credits"], get_remaining_quota(user_id)
 
 
 _STORE_LOCK = threading.RLock()
@@ -832,12 +902,51 @@ def _store_read() -> dict:
     data.setdefault("products", [])
     data.setdefault("orders", [])
     data.setdefault("premium_referral_prices", {})
+    data.setdefault("admin_archived_order_ids", [])
     return data
 
 
 def _store_write(data: dict) -> None:
     if not _save_json_checked(STORE_DATA_FILE, data):
         raise OSError("store_write_failed")
+
+
+def store_admin_recent_orders(limit: int = 18) -> list[dict]:
+    """Return the visible recent-order view; archived sales remain in the ledger."""
+    with _STORE_LOCK:
+        data = _store_read()
+        archived_raw = data.get("admin_archived_order_ids", [])
+        archived = {str(value) for value in archived_raw} if isinstance(archived_raw, list) else set()
+        orders = data.get("orders", [])
+        rows = [dict(order) for order in orders if isinstance(order, dict)
+                and str(order.get("id", "")) not in archived] if isinstance(orders, list) else []
+        rows.sort(key=lambda row: str(row.get("created_at") or row.get("updated_at") or ""), reverse=True)
+        return rows[:max(0, int(limit))]
+
+
+def store_archive_recent_orders() -> tuple[int, int]:
+    """Hide only closed orders from admin recent lists; preserve orders and accounting."""
+    terminal = {"delivered", "rejected", "cancelled"}
+    with _STORE_LOCK:
+        data = _store_read()
+        orders = data.get("orders", [])
+        orders = [order for order in orders if isinstance(order, dict)] if isinstance(orders, list) else []
+        archived_raw = data.get("admin_archived_order_ids", [])
+        archived = {str(value) for value in archived_raw} if isinstance(archived_raw, list) else set()
+        before = len(archived)
+        open_count = 0
+        for order in orders:
+            status = str(order.get("status", "")).lower()
+            order_id = str(order.get("id", "")).strip()
+            if status in STORE_OPEN_STATUSES:
+                open_count += 1
+            elif status in terminal and order_id:
+                archived.add(order_id)
+        newly_archived = len(archived) - before
+        if newly_archived:
+            data["admin_archived_order_ids"] = sorted(archived)
+            _store_write(data)
+        return newly_archived, open_count
 
 
 PURCHASE_POINT_DISCOUNT_PERCENT = 2
@@ -1496,47 +1605,50 @@ async def promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 def apply_referral(user_id: int, referrer_id: int) -> bool:
-    """Acredita una invitación una sola vez, sin permitir auto-invitaciones."""
+    """Acredita una invitación y un crédito de paquete una sola vez."""
     if user_id <= 0 or referrer_id <= 0 or user_id == referrer_id or is_owner(user_id):
         return False
     try:
-        data = _load_json(USERS_DATA_FILE)
-        users = data.get("users", {})
-        if not isinstance(users, dict) or str(user_id) not in users:
-            return False
-        invited = users[str(user_id)]
-        if not isinstance(invited, dict):
-            return False
-        _ensure_data_quota_fields(invited)
-        if invited.get("referred_by") or invited.get("referral_rewarded"):
-            return False
-        inviter = users.get(str(referrer_id))
-        if not isinstance(inviter, dict):
-            if not is_owner(referrer_id):
+        with _USERS_DATA_LOCK:
+            data = _load_json(USERS_DATA_FILE)
+            users = data.get("users", {})
+            if not isinstance(users, dict) or str(user_id) not in users:
                 return False
-            inviter = {"user_id": referrer_id, "balance": 0}
-            users[str(referrer_id)] = inviter
-        inviter_default = 0 if is_owner(referrer_id) else REFERRAL_START_BALANCE
-        inviter["balance"] = max(0, int(inviter.get("balance", inviter_default))) + REFERRAL_REWARD
-        _append_balance_movement(data, referrer_id, REFERRAL_REWARD, "referido válido", f"referral:{user_id}")
-        valid_count = sum(1 for account in users.values() if isinstance(account, dict)
-                          and int(account.get("referred_by", 0) or 0) == int(referrer_id)) + 1
-        milestones = inviter.setdefault("referral_milestones", [])
-        if not isinstance(milestones, list):
-            milestones = []
-            inviter["referral_milestones"] = milestones
-        bonus = {5: 25, 10: 50}.get(valid_count, 0)
-        if bonus and valid_count not in milestones:
-            inviter["balance"] += bonus
-            milestones.append(valid_count)
-            _append_balance_movement(data, referrer_id, bonus, f"bono {valid_count} referidos", f"milestone:{referrer_id}:{valid_count}")
-        invited["referred_by"] = referrer_id
-        invited["referral_rewarded"] = True
-        invited["referral_reward"] = REFERRAL_START_BALANCE
-        invited.pop("pending_referrer_id", None)
-        data["users"] = users
-        _save_json(USERS_DATA_FILE, data)
-        return True
+            invited = users[str(user_id)]
+            if not isinstance(invited, dict):
+                return False
+            _ensure_data_quota_fields(invited)
+            if invited.get("referred_by") or invited.get("referral_rewarded"):
+                return False
+            inviter = users.get(str(referrer_id))
+            if not isinstance(inviter, dict):
+                if not is_owner(referrer_id):
+                    return False
+                inviter = {"user_id": referrer_id, "balance": 0}
+                users[str(referrer_id)] = inviter
+            inviter_default = 0 if is_owner(referrer_id) else REFERRAL_START_BALANCE
+            inviter["balance"] = max(0, int(inviter.get("balance", inviter_default))) + REFERRAL_REWARD
+            _append_balance_movement(data, referrer_id, REFERRAL_REWARD, "referido válido", f"referral:{user_id}")
+            credit_entry, _, _ = _ensure_data_referral_credit_state(users, referrer_id)
+            credit_entry["data_referral_credits_earned"] = int(credit_entry.get("data_referral_credits_earned", 0)) + 1
+            users[str(referrer_id)] = credit_entry
+            valid_count = sum(1 for account in users.values() if isinstance(account, dict)
+                              and _referred_by_user_id(account) == int(referrer_id)) + 1
+            milestones = inviter.setdefault("referral_milestones", [])
+            if not isinstance(milestones, list):
+                milestones = []
+                inviter["referral_milestones"] = milestones
+            bonus = {5: 25, 10: 50}.get(valid_count, 0)
+            if bonus and valid_count not in milestones:
+                inviter["balance"] += bonus
+                milestones.append(valid_count)
+                _append_balance_movement(data, referrer_id, bonus, f"bono {valid_count} referidos", f"milestone:{referrer_id}:{valid_count}")
+            invited["referred_by"] = referrer_id
+            invited["referral_rewarded"] = True
+            invited["referral_reward"] = REFERRAL_START_BALANCE
+            invited.pop("pending_referrer_id", None)
+            data["users"] = users
+            return _save_json_checked(USERS_DATA_FILE, data)
     except (TypeError, ValueError, OSError) as exc:
         log.warning("No se pudo acreditar referido (%s).", type(exc).__name__)
         return False
@@ -2097,6 +2209,11 @@ def get_daily_usage(user_id: int) -> int:
 
 
 def add_daily_usage(user_id: int, file_bytes: int) -> None:
+    with _USERS_DATA_LOCK:
+        _add_daily_usage_locked(user_id, file_bytes)
+
+
+def _add_daily_usage_locked(user_id: int, file_bytes: int) -> None:
     try:
         users_data = _load_json(USERS_DATA_FILE)
         users = users_data.get("users", {})
@@ -2203,37 +2320,38 @@ def admin_leaderboard_text(limit: int = 20) -> str:
 
 
 def get_remaining_quota(user_id: int) -> int:
-    if is_owner(user_id) or get_user_plan(user_id) == "premium":
-        return 10**18
-    users_data = _load_json(USERS_DATA_FILE)
-    users = users_data.get("users", {})
-    entry = users.get(str(user_id), {}) if isinstance(users, dict) else {}
-    if not isinstance(entry, dict):
-        return FREE_JOIN_QUOTA_BYTES
-    if get_user_plan(user_id) == "free":
-        _ensure_data_quota_fields(entry)
-        now = datetime.now(timezone.utc)
-        reset_at = entry.get("free_quota_reset_at")
+    with _USERS_DATA_LOCK:
+        if is_owner(user_id) or get_user_plan(user_id) == "premium":
+            return 10**18
+        users_data = _load_json(USERS_DATA_FILE)
+        users = users_data.get("users", {})
+        entry = users.get(str(user_id), {}) if isinstance(users, dict) else {}
+        if not isinstance(entry, dict):
+            return FREE_JOIN_QUOTA_BYTES
+        if get_user_plan(user_id) == "free":
+            _ensure_data_quota_fields(entry)
+            now = datetime.now(timezone.utc)
+            reset_at = entry.get("free_quota_reset_at")
+            try:
+                reset_due = not reset_at or now >= datetime.fromisoformat(reset_at) + timedelta(hours=24)
+            except (TypeError, ValueError):
+                reset_due = True
+            if reset_due:
+                entry["free_quota_remaining_bytes"] = FREE_JOIN_QUOTA_BYTES
+                entry["free_quota_reset_at"] = now.isoformat()
+            entry["data_quota_remaining_bytes"] = (
+                int(entry.get("free_quota_remaining_bytes", FREE_JOIN_QUOTA_BYTES))
+                + int(entry.get("data_bonus_remaining_bytes", 0))
+            )
+            if isinstance(users, dict):
+                users[str(user_id)] = entry
+                users_data["users"] = users
+                _save_json(USERS_DATA_FILE, users_data)
+            return max(0, int(entry["data_quota_remaining_bytes"]))
         try:
-            reset_due = not reset_at or now >= datetime.fromisoformat(reset_at) + timedelta(hours=24)
+            return max(0, int(entry.get("data_quota_remaining_bytes", FREE_JOIN_QUOTA_BYTES)))
         except (TypeError, ValueError):
-            reset_due = True
-        if reset_due:
-            entry["free_quota_remaining_bytes"] = FREE_JOIN_QUOTA_BYTES
-            entry["free_quota_reset_at"] = now.isoformat()
-        entry["data_quota_remaining_bytes"] = (
-            int(entry.get("free_quota_remaining_bytes", FREE_JOIN_QUOTA_BYTES))
-            + int(entry.get("data_bonus_remaining_bytes", 0))
-        )
-        if isinstance(users, dict):
-            users[str(user_id)] = entry
-            users_data["users"] = users
-            _save_json(USERS_DATA_FILE, users_data)
-        return max(0, int(entry["data_quota_remaining_bytes"]))
-    try:
-        return max(0, int(entry.get("data_quota_remaining_bytes", FREE_JOIN_QUOTA_BYTES)))
-    except (TypeError, ValueError):
-        return 0
+            return 0
 
 
 def data_quota_label(size: int) -> str:
@@ -2246,6 +2364,12 @@ def data_quota_label(size: int) -> str:
 
 
 def reserve_data_quota(application: Application, user_id: int, task_id: str, file_bytes: int) -> tuple[bool, str]:
+    with _USERS_DATA_LOCK:
+        return _reserve_data_quota_locked(application, user_id, task_id, file_bytes)
+
+
+def _reserve_data_quota_locked(application: Application, user_id: int, task_id: str,
+                               file_bytes: int) -> tuple[bool, str]:
     """Reserve quota before upload to prevent concurrent tasks from overspending it."""
     if is_owner(user_id) or get_user_plan(user_id) == "premium":
         return True, ""
@@ -2265,9 +2389,36 @@ def reserve_data_quota(application: Application, user_id: int, task_id: str, fil
     return True, ""
 
 
-def release_data_quota_reservation(application: Application, user_id: int, task_id: str) -> None:
+def available_transfer_size_limit(application: Application, user_id: int, task_id: str,
+                                  configured_limit: int | None = None) -> int | None:
+    with _USERS_DATA_LOCK:
+        return _available_transfer_size_limit_locked(
+            application, user_id, task_id, configured_limit,
+        )
+
+
+def _available_transfer_size_limit_locked(application: Application, user_id: int,
+                                          task_id: str,
+                                          configured_limit: int | None = None) -> int | None:
+    """Cap download/temp files to this user's currently unreserved transfer balance."""
+    if is_owner(user_id) or get_user_plan(user_id) == "premium":
+        return configured_limit
     reservations = application.bot_data.get("data_quota_reservations", {})
-    reservations.pop((int(user_id), str(task_id)), None)
+    reserved_by_other_tasks = sum(
+        max(0, int(amount))
+        for (reserved_user, reserved_task), amount in reservations.items()
+        if reserved_user == int(user_id) and str(reserved_task) != str(task_id)
+    )
+    available = max(0, get_remaining_quota(user_id) - reserved_by_other_tasks)
+    if configured_limit is not None:
+        available = min(available, max(0, int(configured_limit)))
+    return available
+
+
+def release_data_quota_reservation(application: Application, user_id: int, task_id: str) -> None:
+    with _USERS_DATA_LOCK:
+        reservations = application.bot_data.get("data_quota_reservations", {})
+        reservations.pop((int(user_id), str(task_id)), None)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -3055,7 +3206,7 @@ def quota_exhausted_text(user_id: int | None = None) -> str:
         "🚫 Se agotó tu cuota de datos.",
         "",
         f"Disponible: {data_quota_label(remaining)}",
-        "Revisa tu cuota o consulta los planes Premium.",
+        "Consulta tu cuota, canjea datos con referidos o revisa Premium.",
     ]
     box = card("⚠️ cuota agotada", lines)
     return f"{box}\n\n{BOT_FOOTER}"
@@ -3065,6 +3216,7 @@ def quota_exhausted_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [btn("📊 mi cuota", callback_data="my_quota"),
          btn("👑 planes Premium", callback_data="plans")],
+        [btn("📦 canjear datos por referidos", callback_data="data_packages:open")],
         [btn("🏠 inicio", callback_data="home")],
     ])
 
@@ -3743,16 +3895,18 @@ def payment_details_keyboard() -> list[list[InlineKeyboardButton]]:
 
 
 def referrals_text(user_id: int, bot_username: str | None = None) -> str:
-    """Referral balance and invitation details, without plans or data purchases."""
+    """Muestra el saldo monetario y los referidos para paquetes por separado."""
     stats = referral_stats(user_id)
     link = referral_link(user_id, bot_username)
     lines = [
         f"💰 Saldo: {get_user_balance(user_id)}$",
         f"👥 Referidos válidos: {stats['valid']}",
+        f"📦 Referidos disponibles para datos: {stats['data_package_credits']}",
         f"🎁 Saldo ganado: {stats['earned']}$",
         f"↘️ Saldo utilizado: {stats['spent']}$",
         "",
-        "Cada referido válido te acredita 5$.",
+        "Cada persona referida válida cuenta una sola vez y aporta 1 referido para paquetes de datos.",
+        "El saldo monetario de referidos se mantiene separado de los paquetes y de los puntos por compras.",
         "Comparte tu enlace personal para invitar a otras personas:",
         f"{{mono:{link}}}",
     ]
@@ -3767,6 +3921,7 @@ def referrals_keyboard(user_id: int, bot_username: str | None = None) -> InlineK
     return InlineKeyboardMarkup([
         [btn("📤 compartir el bot", url=share_url),
          btn("📋 copiar mi enlace", copy_text=CopyTextButton(text=link))],
+        [btn("📦 paquetes de datos", callback_data="data_packages:open")],
         [btn("🏠 inicio", callback_data="home")],
     ])
 
@@ -3811,14 +3966,19 @@ def data_packages_text(user_id: int) -> str:
     if is_owner(user_id):
         lines = [*_active_plan_summary_lines(user_id), "", "Tu plan Creador mantiene acceso ilimitado."]
     else:
+        credits = referral_stats(user_id)["data_package_credits"]
         lines = [
-            f"Saldo disponible: {get_user_balance(user_id)}$",
+            f"Referidos disponibles para paquetes: {credits}",
             f"Datos disponibles: {data_quota_label(get_remaining_quota(user_id))}",
             "",
-            "Paquetes adicionales pagados con saldo de referidos:",
-            *[f"• {item['name']} — {item['price']}$" for item in DATA_PACKAGES.values()],
+            "Canjea los referidos válidos que has ganado:",
+            *[f"• {item['name']} — {item['referrals']} "
+              f"{'referido' if item['referrals'] == 1 else 'referidos'}"
+              for item in DATA_PACKAGES.values()],
             "",
-            "Los datos comprados no vencen y se descuentan al completar transferencias.",
+            "Cada persona referida válida cuenta una sola vez y aporta 1 referido para canjear. Se descuenta al confirmar el paquete.",
+            "Los referidos se usan para estos paquetes, no los puntos de compra ni el saldo monetario.",
+            "Los datos canjeados no vencen y se descuentan al completar transferencias.",
         ]
     return f"{card('📦 paquetes de datos', lines)}\n\n{BOT_FOOTER}"
 
@@ -3830,7 +3990,7 @@ def data_packages_keyboard(user_id: int) -> InlineKeyboardMarkup:
         for index in range(0, len(packages), 2):
             rows.append([
                 btn(
-                    f"🛒 {packages[offset][1]['name']} · {packages[offset][1]['price']}$",
+                    f"📦 {packages[offset][1]['name']} · {packages[offset][1]['referrals']} ref.",
                     callback_data=f"data_package:select:{packages[offset][0]}",
                 )
                 for offset in range(index, min(index + 2, len(packages)))
@@ -3842,15 +4002,15 @@ def data_packages_keyboard(user_id: int) -> InlineKeyboardMarkup:
 def data_package_confirmation_text(user_id: int, package_key: str) -> str:
     package = DATA_PACKAGES[package_key]
     remaining = get_remaining_quota(user_id)
-    balance = get_user_balance(user_id)
+    credits = referral_stats(user_id)["data_package_credits"]
     lines = [
         f"Paquete: {package['name']}",
-        f"Costo: {package['price']}$ de saldo",
-        f"Saldo actual: {balance}$",
-        f"Saldo después: {max(0, balance - package['price'])}$",
+        f"Costo: {package['referrals']} referidos",
+        f"Referidos disponibles: {credits}",
+        f"Referidos restantes después del canje: {max(0, credits - package['referrals'])}",
         "",
-        "El cupo se sumará a tus datos",
-        "disponibles y no vence por tiempo.",
+        "Este canje usa únicamente referidos; no descuenta saldo ni puntos de compra.",
+        "Los datos se suman a tu cuota y no vencen.",
         f"Ahora: {data_quota_label(remaining)}",
         f"Después de comprar: {data_quota_label(remaining + package['bytes'])}",
     ]
@@ -3859,7 +4019,7 @@ def data_package_confirmation_text(user_id: int, package_key: str) -> str:
 
 def data_package_confirmation_keyboard(package_key: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [btn("✅ comprar con saldo", callback_data=f"data_package:confirm:{package_key}")],
+        [btn("✅ canjear créditos", callback_data=f"data_package:confirm:{package_key}")],
         [btn("⬅️ volver a paquetes", callback_data="data_packages:open")],
     ])
 
@@ -4064,23 +4224,35 @@ def _store_finish_new_product(state: dict, photo_file_id: str | None = None) -> 
 
 
 def store_admin_orders_text() -> str:
-    orders = _store_read().get("orders", [])
-    orders = [order for order in orders if isinstance(order, dict)
-              and isinstance(order.get("item"), dict) and order["item"].get("kind") == "file"][:12] \
-        if isinstance(orders, list) else []
+    orders = [order for order in store_admin_recent_orders(100)
+              if isinstance(order.get("item"), dict) and order["item"].get("kind") == "file"][:12]
     lines = ["Últimos pedidos y canjes de publicaciones de la Tienda.", ""]
     for order in orders:
         item = order.get("item", {})
-        lines.append(f"#{order.get('id', '?')} · {str(item.get('title', 'Archivo'))[:34]}")
-        lines.append(f"ID {order.get('user_id', '?')} · {order.get('status', '?')} · {order.get('method') or 'sin método'}")
+        user_id = int(order.get("user_id", 0) or 0)
+        profile_name, profile_username = store_registered_buyer_identity(user_id, "", None)
+        buyer_name = html.escape(str(order.get("buyer_name") or profile_name or "Usuario")[:60], quote=False)
+        username = str(order.get("username") or profile_username or "").strip().lstrip("@")
+        buyer = f"{buyer_name} (@{html.escape(username, quote=False)})" if username else buyer_name
+        title = html.escape(str(item.get("title", "Archivo"))[:34], quote=False)
+        lines.append(f"📦 #{html.escape(str(order.get('id', '?')))} · {title}")
+        lines.append(f"👤 Comprador: {buyer}")
+        lines.append(f"🆔 Telegram: {{mono:{user_id if user_id > 0 else '?'}}} · {order.get('status', '?')} · {html.escape(str(order.get('method') or 'sin método'), quote=False)}")
         if order.get("amount_cup"):
             lines.append(f"{order['amount_cup']} CUP")
         if order.get("amount_referral"):
             lines.append(f"{order['amount_referral']}$ de referidos")
         lines.append("")
-    if len(lines) <= 2:
+    if not orders:
         lines.append("Todavía no hay pedidos de la Tienda.")
     return card("🧾 pedidos de la Tienda", lines)
+
+
+def store_admin_orders_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [btn("🧹 archivar pedidos finalizados", callback_data="admin:store:orders_clear")],
+        [btn("⬅️ gestión de la Tienda", callback_data="admin:store")],
+    ])
 
 
 def premium_admin_orders_text() -> str:
@@ -4151,12 +4323,18 @@ async def notify_store_admins(bot_obj, order: dict, *, receipt_message=None) -> 
     if order.get("status") in {"receipt_received", "delivery_failed"}:
         is_premium = order.get("item", {}).get("kind") == "premium"
         action_prefix = "admin:premium" if is_premium else "admin:store"
-        markup = InlineKeyboardMarkup([
-            [btn("✅ verificar y activar" if is_premium else "✅ verificar y entregar",
-                 callback_data=f"{action_prefix}:approve:{order['id']}")],
-            [btn("❌ rechazar solicitud" if is_premium else "❌ rechazar pedido",
-                 callback_data=f"{action_prefix}:reject:{order['id']}")],
-        ])
+        rows = [[btn("📦 revisar y activar" if is_premium else "📦 revisar y entregar producto",
+                     callback_data=f"{action_prefix}:approve:{order['id']}")]]
+        if order.get("status") == "receipt_received":
+            rows.append([btn("❌ rechazar solicitud" if is_premium else "❌ rechazar pedido",
+                             callback_data=f"{action_prefix}:reject:{order['id']}")])
+        markup = InlineKeyboardMarkup(rows)
+    elif order.get("status") in STORE_OPEN_STATUSES:
+        is_premium = order.get("item", {}).get("kind") == "premium"
+        action_prefix = "admin:premium" if is_premium else "admin:store"
+        markup = InlineKeyboardMarkup([[
+            btn("📂 abrir / actualizar pedido", callback_data=f"{action_prefix}:open:{order['id']}")
+        ]])
     recipients = store_admin_ids()
     for admin_id in recipients:
         try:
@@ -5679,6 +5857,7 @@ async def process_task(job: TransferTask, application: Application) -> None:
     temp_path = Path(job.temp_path) if job.temp_path else None
     progress_state = {"started": time.monotonic(), "last": 0.0, "last_bucket": -1}
     quota_reserved = False
+    quota_file_limit: int | None = None
 
     async def report_download_progress(received, total):
         now = time.monotonic()
@@ -5703,7 +5882,28 @@ async def process_task(job: TransferTask, application: Application) -> None:
 
     try:
         max_mib = env_int("MAX_FILE_SIZE_MIB", 0, minimum=0)
-        max_bytes = max_mib * MIB if max_mib else None
+        configured_max_bytes = max_mib * MIB if max_mib else None
+        quota_file_limit = available_transfer_size_limit(
+            application, job.user_id, job.task_id, None,
+        )
+        max_bytes = configured_max_bytes
+        if quota_file_limit is not None:
+            max_bytes = quota_file_limit if max_bytes is None else min(max_bytes, quota_file_limit)
+            if quota_file_limit <= 0:
+                raise ValueError(quota_exhausted_text(job.user_id))
+        if job.source_kind == "media" and job.source_message and max_bytes is not None:
+            source_size_hint = None
+            for media_name in ("document", "video", "animation", "audio", "voice", "video_note"):
+                media = getattr(job.source_message, media_name, None)
+                if media:
+                    source_size_hint = getattr(media, "file_size", None)
+                    break
+            if not source_size_hint and getattr(job.source_message, "photo", None):
+                source_size_hint = getattr(job.source_message.photo[-1], "file_size", None)
+            if source_size_hint and source_size_hint > max_bytes:
+                if quota_file_limit is not None and source_size_hint > quota_file_limit:
+                    raise ValueError(quota_exhausted_text(job.user_id))
+                raise ValueError(f"Supera {_size_label(max_bytes, 0)}")
         if temp_path is None or not temp_path.exists() or not job.download_complete:
             job.set_state("downloading")
             await _edit_task_status(job, card("📥 descargando", [
@@ -5787,11 +5987,13 @@ async def process_task(job: TransferTask, application: Application) -> None:
 
         validate_downloaded_file(temp_path, filename)
         quota_size = size
-        if max_bytes and size > max_bytes and not is_owner(job.user_id):
+        if max_bytes is not None and size > max_bytes and not is_owner(job.user_id):
             temp_path.unlink(missing_ok=True)
             if temp_path.parent.name.startswith("tg-platform-"):
                 shutil.rmtree(temp_path.parent, ignore_errors=True)
             job.temp_path = None
+            if quota_file_limit is not None and size > quota_file_limit:
+                raise ValueError(quota_exhausted_text(job.user_id))
             raise ValueError(f"Supera {_size_label(max_bytes, 0)}")
 
         ok, err_msg = reserve_data_quota(application, job.user_id, job.task_id, quota_size)
@@ -6038,6 +6240,9 @@ async def process_task(job: TransferTask, application: Application) -> None:
             return
         else:
             error_text = str(exc)
+            if (quota_file_limit is not None and max_bytes == quota_file_limit
+                    and any(word in error_text.casefold() for word in ("size", "tamaño", "bytes", "limit"))):
+                error_text = quota_exhausted_text(job.user_id)
             if "HTTP 502" in error_text and "Sandbox does not exist" in error_text:
                 error_text = (
                     "HTTP 502: el enlace apunta a un sandbox de Manus terminado. "
@@ -7323,6 +7528,33 @@ async def jkadmin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
+async def admin_app_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Issue a one-time Admin APK pairing code to an authorized admin in private chat."""
+    if not is_private_update(update):
+        return
+    user = update.effective_user
+    message = update.effective_message
+    chat = update.effective_chat
+    if not user or not message or not chat or chat.type != "private":
+        return
+    if not is_admin(user.id):
+        await message.reply_text("Esta función está disponible solo para administradores autorizados.")
+        return
+    try:
+        code = admin_api.issue_pairing_code(user.id)
+    except Exception as exc:
+        log.warning("No se pudo emitir un código Admin APK (%s).", type(exc).__name__)
+        await message.reply_text("No se pudo generar el código. Inténtalo de nuevo en unos minutos.")
+        return
+    await message.reply_text(
+        "Código temporal de Tod4S3 Admin:\n\n"
+        f"<code>{code}</code>\n\n"
+        "Caduca en 5 minutos, solo se puede usar una vez y no lo compartas. "
+        "Introdúcelo en la APK Admin para emparejar este dispositivo.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 # ═══════════════════════════════════════════════════════════════
 #  MANEJADOR DE CALLBACKS
 # ═══════════════════════════════════════════════════════════════
@@ -7356,6 +7588,38 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if isinstance(state, dict) and str(state.get("step", "")).startswith(("ai_", "apk_", "admin_cloud_")):
             context.user_data.pop("admin_state", None)
         await query.answer(sc("Esta opción ya no está disponible en el panel"), show_alert=True)
+        return
+    if query.data == "support:reply:cancel":
+        if not is_admin(user.id):
+            await query.answer(sc("Acción solo para administradores"), show_alert=True)
+            return
+        context.user_data.pop("support_reply_to", None)
+        await query.answer(sc("Respuesta cancelada"))
+        if query.message and hasattr(query.message, "reply_text"):
+            await query.message.reply_text(sc("No se envió ninguna respuesta."))
+        return
+    if str(query.data or "").startswith("support:reply:"):
+        if not is_admin(user.id) or not update.effective_chat or update.effective_chat.type != "private":
+            await query.answer(sc("Acción solo para administradores"), show_alert=True)
+            return
+        match = re.fullmatch(r"support:reply:(\d{1,20})", str(query.data))
+        target_id = int(match.group(1)) if match else 0
+        if target_id <= 0:
+            await query.answer(sc("Usuario de soporte no válido"), show_alert=True)
+            return
+        context.user_data["support_reply_to"] = target_id
+        await query.answer(sc("Escribe tu respuesta"))
+        if query.message and hasattr(query.message, "reply_text"):
+            await query.message.reply_text(
+                card("💬 responder soporte", [
+                    f"Destinatario: {{mono:{target_id}}}",
+                    "Escribe el mensaje que quieres enviar.",
+                    "El destino está fijado por el aviso de soporte.",
+                ]),
+                reply_markup=InlineKeyboardMarkup([[
+                    btn("Cancelar", callback_data="support:reply:cancel")
+                ]]),
+            )
         return
     if query.data.startswith("admin:apk_delete:"):
         if not is_admin(user.id) or not update.effective_chat or update.effective_chat.type != "private":
@@ -7761,20 +8025,65 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=referrals_keyboard(user.id, context.application.bot_data.get("bot_username")),
         )
         return
-    if query.data == "data_packages:open" or query.data.startswith("data_package:"):
-        await query.answer(sc("La compra de paquetes de datos ya no está disponible."), show_alert=True)
+    if query.data == "data_packages:open":
+        await query.answer()
         await edit_query_message_text(
-            query.message,
-            card("📊 cuota de datos", [
-                "La compra de paquetes de datos ya no está disponible.",
-                "Consulta tu cuota o revisa los planes Premium desde el menú.",
-            ]),
-            reply_markup=InlineKeyboardMarkup([
-                [btn("📊 mi cuota", callback_data="my_quota"),
-                 btn("👑 planes Premium", callback_data="plans")],
-                [btn("🏠 inicio", callback_data="home")],
-            ]),
+            query.message, data_packages_text(user.id),
+            reply_markup=data_packages_keyboard(user.id),
         )
+        return
+    if query.data.startswith("data_package:"):
+        parts = query.data.split(":", 2)
+        action = parts[1] if len(parts) > 1 else ""
+        package_key = parts[2] if len(parts) > 2 else ""
+        package = DATA_PACKAGES.get(package_key)
+        if is_owner(user.id) or package is None:
+            await query.answer(sc("Este paquete no está disponible para tu cuenta."), show_alert=True)
+            await edit_query_message_text(
+                query.message, data_packages_text(user.id),
+                reply_markup=data_packages_keyboard(user.id),
+            )
+            return
+        if action == "select":
+            await query.answer()
+            await edit_query_message_text(
+                query.message, data_package_confirmation_text(user.id, package_key),
+                reply_markup=data_package_confirmation_keyboard(package_key),
+            )
+            return
+        if action == "confirm":
+            ok, reason, credits_left, quota_left = purchase_data_package(
+                user.id, package_key, getattr(query, "id", None),
+            )
+            if not ok:
+                if reason == "insufficient":
+                    notice = (f"Necesitas {package['referrals']} referidos; "
+                              f"tienes {credits_left}. Cada persona referida válida cuenta una vez.")
+                elif reason == "request_conflict":
+                    notice = "Este canje ya se usó para otra solicitud. Vuelve a abrir los paquetes."
+                elif reason == "storage_error":
+                    notice = "No se pudo guardar el canje; tus referidos no se descontaron. Inténtalo otra vez."
+                else:
+                    notice = "No se pudo completar el canje."
+                await query.answer(sc(notice), show_alert=True)
+                await edit_query_message_text(
+                    query.message, data_packages_text(user.id),
+                    reply_markup=data_packages_keyboard(user.id),
+                )
+                return
+            schedule_data_backup(context.application, "canje de paquete de datos por referidos")
+            await query.answer(sc("Paquete canjeado"))
+            await edit_query_message_text(query.message, card("✅ paquete de datos canjeado", [
+                f"Paquete: {package['name']}",
+                f"Créditos restantes: {credits_left}",
+                f"Datos disponibles: {data_quota_label(quota_left)}",
+                "El bono no vence y se usa junto con tu cuota gratis.",
+            ]) + f"\n\n{BOT_FOOTER}", reply_markup=InlineKeyboardMarkup([
+                [btn("📦 otros paquetes", callback_data="data_packages:open")],
+                [btn("🏠 inicio", callback_data="home")],
+            ]))
+            return
+        await query.answer(sc("Acción de paquete no válida."), show_alert=True)
         return
     if query.data == "plans" or query.data.startswith(("plans:buy", "plans:cash", "plans:confirm:", "plans:purchase:", "plans:unavailable:")):
         await query.answer()
@@ -8212,7 +8521,63 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer()
             await edit_query_message_text(
                 query.message, store_admin_orders_text(),
-                reply_markup=InlineKeyboardMarkup([[btn("⬅️ gestión de la Tienda", callback_data="admin:store")]]),
+                reply_markup=store_admin_orders_keyboard(),
+            )
+            return
+
+        if query.data == "admin:store:orders_clear":
+            await query.answer()
+            await edit_query_message_text(
+                query.message,
+                card("🧹 archivar pedidos finalizados", [
+                    "Se ocultarán de esta lista los pedidos entregados, rechazados o cancelados.",
+                    "Los pedidos abiertos seguirán visibles y el historial de ventas no se borrará.",
+                    "¿Quieres continuar?",
+                ]),
+                reply_markup=InlineKeyboardMarkup([
+                    [btn("Sí, archivar finalizados", callback_data="admin:store:orders_clear_confirm")],
+                    [btn("Cancelar", callback_data="admin:store:orders")],
+                ]),
+            )
+            return
+
+        if query.data == "admin:store:orders_clear_confirm":
+            archived_count, open_count = store_archive_recent_orders()
+            schedule_data_backup(context.application, "pedidos finalizados archivados de la vista reciente")
+            await query.answer(sc("Lista actualizada"))
+            await edit_query_message_text(
+                query.message,
+                card("✅ pedidos recientes actualizados", [
+                    f"Pedidos finalizados ocultos: {archived_count}",
+                    f"Pedidos abiertos que se conservaron: {open_count}",
+                    "El registro completo de ventas permanece intacto.",
+                ]),
+                reply_markup=store_admin_orders_keyboard(),
+            )
+            return
+
+        if query.data.startswith(("admin:store:open:", "admin:premium:open:")):
+            order_id = query.data.rsplit(":", 1)[-1]
+            order = store_order(order_id)
+            if not order:
+                await query.answer(sc("No se encontró el pedido"), show_alert=True)
+                return
+            item = order.get("item", {}) if isinstance(order.get("item"), dict) else {}
+            is_premium_order = item.get("kind") == "premium"
+            action_prefix = "admin:premium" if is_premium_order else "admin:store"
+            rows = []
+            if order.get("status") in {"receipt_received", "delivery_failed"}:
+                rows.append([btn("📦 verificar y entregar", callback_data=f"{action_prefix}:approve:{order_id}")])
+            if order.get("status") == "receipt_received":
+                rows.append([btn("❌ rechazar pedido", callback_data=f"{action_prefix}:reject:{order_id}")])
+            if order.get("status") in STORE_OPEN_STATUSES:
+                rows.append([btn("🔄 actualizar estado", callback_data=f"{action_prefix}:open:{order_id}")])
+            rows.append([btn("⬅️ gestión de la Tienda", callback_data="admin:store")])
+            await query.answer()
+            await edit_query_message_text(
+                query.message,
+                store_order_notice_text(order),
+                reply_markup=InlineKeyboardMarkup(rows),
             )
             return
 
@@ -9736,6 +10101,36 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     text = (message.text or "").strip()
 
+    if "support_reply_to" in context.user_data:
+        if not is_admin(user.id):
+            context.user_data.pop("support_reply_to", None)
+            await message.reply_text(sc("La sesión de respuesta ya no está autorizada."))
+            return
+        try:
+            target_id = int(context.user_data.get("support_reply_to", 0))
+        except (TypeError, ValueError):
+            target_id = 0
+        if target_id <= 0:
+            context.user_data.pop("support_reply_to", None)
+            await message.reply_text(sc("El destinatario ya no es válido. Vuelve a abrir el aviso de soporte."))
+            return
+        if not text:
+            await message.reply_text(sc("Escribe el texto de la respuesta o cancélala con el botón."))
+            return
+        try:
+            await context.bot.send_message(
+                chat_id=target_id,
+                text=card("📩 respuesta de soporte", [text[:3000]]),
+                parse_mode=None,
+            )
+        except Exception:
+            log.exception("No se pudo responder ticket de usuario %s", target_id)
+            await message.reply_text(sc("No se pudo enviar. El destinatario quedó guardado para que puedas reintentar."))
+        else:
+            context.user_data.pop("support_reply_to", None)
+            await message.reply_text(sc("✅ Respuesta enviada al usuario."))
+        return
+
     # Aceptar el teléfono aunque el usuario haya respondido directamente al
     # mensaje de instrucciones sin pulsar el botón inline que activa el estado.
     phone_candidate = re.sub(r"[\s()+.-]", "", text)
@@ -10577,7 +10972,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await message.reply_text(sc("Soporte no disponible."))
             return
         body = text[:3000]
-        username = f"@{user.username}" if user.username else "(sin alias)"
+        username = html.escape(f"@{user.username}" if user.username else "(sin alias)", quote=False)
+        safe_body = html.escape(body, quote=False)
         try:
             await context.bot.send_message(
                 chat_id=owner_id,
@@ -10585,10 +10981,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     f"📩 Nuevo mensaje de soporte\n"
                     f"👤 De: {username}\n"
                     f"🆔 ID: <code>{user.id}</code>\n\n"
-                    f"{body}\n\n"
-                    f"👉 Responde con:\n<code>/reply {user.id} tu respuesta</code>"
+                    f"{safe_body}\n\n"
+                    "Pulsa Responder para contestar desde este chat."
                 ),
                 parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[
+                    btn("💬 Responder", callback_data=f"support:reply:{user.id}")
+                ]]),
             )
             context.user_data.pop("awaiting_support", None)
             await message.reply_text(
@@ -10960,6 +11359,12 @@ async def post_init(application: Application) -> None:
     loop = asyncio.get_running_loop()
     from web_store import configure_app_backup_notifier, configure_app_task_bridge
 
+    try:
+        import admin_runtime
+        admin_runtime.install(sys.modules[__name__], application, loop)
+    except Exception as exc:
+        log.exception("No se pudo configurar la API privada de Tod4S3 Admin (%s).", type(exc).__name__)
+
     def app_task_bridge(action: str, user_id: int, payload: dict) -> tuple[dict, int]:
         future = asyncio.run_coroutine_threadsafe(
             sync_app_task_request(application, action, user_id, payload), loop
@@ -11325,6 +11730,19 @@ def sync_app_profile(user_id: int) -> dict:
     profile["referrals"] = stats["valid"]
     profile["referral_earned"] = stats["earned"]
     profile["referral_spent"] = stats["spent"]
+    profile["data_package_credits"] = stats["data_package_credits"]
+    profile["data_packages"] = [
+        {"id": package_id, "name": package["name"], "bytes": package["bytes"],
+         "referrals": package["referrals"]}
+        for package_id, package in DATA_PACKAGES.items()
+    ]
+    users_data = _load_json(USERS_DATA_FILE)
+    users = users_data.get("users", {}) if isinstance(users_data, dict) else {}
+    account = users.get(str(user_id), {}) if isinstance(users, dict) else {}
+    try:
+        profile["data_bonus_remaining_bytes"] = max(0, int(account.get("data_bonus_remaining_bytes", 0)))
+    except (TypeError, ValueError, AttributeError):
+        profile["data_bonus_remaining_bytes"] = 0
     purchase_points = purchase_points_stats(user_id)
     profile["purchase_points_balance"] = purchase_points["balance"]
     profile["purchase_points_earned"] = purchase_points["earned"]
@@ -11422,6 +11840,35 @@ def sync_app_profile_photo(user_id: int) -> bytes | None:
 async def sync_app_task_request(application: Application, action: str, user_id: int,
                                 payload: dict) -> tuple[dict, int]:
     """Acciones de cola solicitadas por un dispositivo emparejado."""
+    if action == "redeem_data_package":
+        package_id = str(payload.get("package_id", "")).strip()
+        redemption_id = str(payload.get("redemption_id", "")).strip()
+        if package_id not in DATA_PACKAGES or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", redemption_id):
+            return {"ok": False, "error": "invalid_data_package"}, 400
+        ok, reason, credits_left, quota_left = purchase_data_package(
+            user_id, package_id, redemption_id,
+        )
+        if not ok:
+            if reason == "insufficient":
+                return {"ok": False, "error": "insufficient_referral_credits",
+                        "credits": credits_left,
+                        "required": DATA_PACKAGES[package_id]["referrals"]}, 409
+            status = 400 if reason in {"invalid", "invalid_request_id"} else 503
+            return {"ok": False, "error": reason}, status
+        schedule_data_backup(application, "canje de paquete de datos desde Tod4S3 Sync")
+        with _USERS_DATA_LOCK:
+            users_data = _load_json(USERS_DATA_FILE)
+            users = users_data.get("users", {}) if isinstance(users_data, dict) else {}
+            account = users.get(str(user_id), {}) if isinstance(users, dict) else {}
+            try:
+                bonus_remaining = max(0, int(account.get("data_bonus_remaining_bytes", 0)))
+            except (TypeError, ValueError, AttributeError):
+                bonus_remaining = 0
+        return {"ok": True, "package_id": package_id,
+                "data_package_credits": credits_left,
+                "data_bonus_remaining_bytes": bonus_remaining,
+                "quota_remaining_bytes": quota_left,
+                "duplicate": reason == "duplicate"}, 200
     if action == "delete_delivery":
         task_id = str(payload.get("task_id", "")).strip()
         if not task_id or len(task_id) > 200:
@@ -11804,6 +12251,7 @@ def main() -> None:
     application.add_handler(CommandHandler("promo", promo_command))
     application.add_handler(CommandHandler("backup", backup_command))
     application.add_handler(CommandHandler("jkadmin", jkadmin_command))
+    application.add_handler(CommandHandler("adminapp", admin_app_command))
     application.add_handler(CommandHandler("crear_ia", create_ai_account_command))
     application.add_handler(CommandHandler("desactivar_ia", deactivate_ai_account_command))
     application.add_handler(CommandHandler("liberar_ia", release_ai_device_command))

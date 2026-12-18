@@ -27,7 +27,7 @@ jobs:
 
       - name: Build signed APK with the existing debug key
         working-directory: sync-app
-        run: ./gradlew --no-daemon assembleDebug
+        run: ./gradlew --no-daemon :app:assembleDebug
 
       - name: Verify signature, replace old APKs, and write update manifest
         shell: bash
@@ -98,7 +98,7 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A -- '*.apk' web/android-update.json
+          git add -A -- 'Tod4S3-Sync-v*.apk' web/android-update.json
           if git diff --cached --quiet; then
             echo "APK and update manifest are already current."
           else
