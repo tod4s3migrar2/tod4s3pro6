@@ -3830,6 +3830,7 @@ def main_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
             f"👥 Referidos · saldo {get_user_balance(user_id) if user_id is not None else 0}$",
             callback_data="balance", style="primary",
         )],
+        [InlineKeyboardButton("📦 Paquetes de datos", callback_data="data_packages:open", style="primary")],
         [InlineKeyboardButton("👑 Planes Premium", callback_data="plans", style="primary")],
         [InlineKeyboardButton("📋 Cola", callback_data="open_queue", style="primary"),
          InlineKeyboardButton("📒 Historial", callback_data="open_history", style="primary")],
@@ -3858,6 +3859,7 @@ def all_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [btn("📥 descargas", callback_data="downloads"),
          btn("👥 referidos", callback_data="balance")],
+        [btn("📦 paquetes de datos", callback_data="data_packages:open")],
         [btn("👑 planes Premium", callback_data="plans")],
         [btn("📊 mi cuota", callback_data="my_quota"),
          btn("📜 historial", callback_data="open_history")],
@@ -3873,6 +3875,7 @@ def action_menu_keyboard() -> InlineKeyboardMarkup:
         [btn("📊 mi cuota", callback_data="my_quota"),
          btn("🏆 top", callback_data="top:users")],
         [btn("👥 referidos", callback_data="balance")],
+        [btn("📦 paquetes de datos", callback_data="data_packages:open")],
         [btn("👑 planes Premium", callback_data="plans")],
         [btn("🏠 inicio", callback_data="home")],
     ])
@@ -11234,15 +11237,43 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 # ═══════════════════════════════════════════════════════════════
 #  INICIALIZACIÓN Y ARRANQUE DEL BOT
 # ═══════════════════════════════════════════════════════════════
+def _backup_diagnostic_once(
+    application: Application,
+    issue: str,
+    level: str,
+    message: str,
+    *args,
+) -> None:
+    reported = application.bot_data.setdefault("telegram_backup_reported_issues", set())
+    if issue in reported:
+        return
+    reported.add(issue)
+    getattr(log, level)(message, *args)
+
+
 def schedule_data_backup(application: Application, reason: str = "cambio de datos") -> None:
     """Programa una única copia cifrada para el último cambio de estado."""
     backup_chat_id = configured_backup_chat_id()
     layout = application.bot_data.get("telegram_backup_layout")
     current = application.bot_data.get("telegram_backup_pending_task")
-    if not backup_chat_id or layout is None:
+    if not backup_chat_id:
+        _backup_diagnostic_once(
+            application, "missing_chat", "error",
+            "No se programó el respaldo automático (%s): configura TELEGRAM_BACKUP_CHAT_ID.", reason,
+        )
+        return
+    if layout is None:
+        _backup_diagnostic_once(
+            application, "missing_layout", "error",
+            "No se programó el respaldo automático (%s): falta telegram_backup_layout.", reason,
+        )
         return
     if application.bot_data.get("telegram_backup_hold"):
-        log.warning("Respaldo automático pausado para no sustituir una copia no restaurada; cambio=%s. Ejecuta /backup tras revisar el estado.", reason)
+        _backup_diagnostic_once(
+            application, "hold", "warning",
+            "Respaldo automático pausado para no sustituir una copia no restaurada; cambio=%s. Ejecuta /backup tras revisar el estado.",
+            reason,
+        )
         return
     async def run() -> None:
         lock = application.bot_data.get("telegram_backup_lock")
@@ -11251,16 +11282,27 @@ def schedule_data_backup(application: Application, reason: str = "cambio de dato
             application.bot_data["telegram_backup_lock"] = lock
         async with lock:
             try:
-                await backup_to_telegram(
+                saved = await backup_to_telegram(
                     application.bot,
                     getattr(application.bot, "token", ""),
                     backup_chat_id,
                     layout,
                     logger=log,
                 )
+                if not saved:
+                    _backup_diagnostic_once(
+                        application, "not_confirmed", "warning",
+                        "Telegram no confirmó el respaldo automático (%s).", reason,
+                    )
+                    return
+                application.bot_data.get("telegram_backup_reported_issues", set()).discard("not_confirmed")
+                application.bot_data.get("telegram_backup_reported_issues", set()).discard("exception")
                 log.info("Respaldo automático completado: %s", reason)
             except Exception as exc:
-                log.warning("Respaldo automático omitido (%s, %s).", reason, type(exc).__name__)
+                _backup_diagnostic_once(
+                    application, "exception", "warning",
+                    "Respaldo automático omitido (%s, %s).", reason, type(exc).__name__,
+                )
     application.bot_data["telegram_backup_pending_task"] = asyncio.create_task(run())
 
 
@@ -11444,13 +11486,15 @@ async def post_init(application: Application) -> None:
         else:
             for attempt in range(1, 4):
                 try:
-                    await backup_to_telegram(
+                    saved = await backup_to_telegram(
                         application.bot,
                         getattr(application.bot, "token", ""),
                         backup_chat_id,
                         backup_layout,
                         logger=log,
                     )
+                    if not saved:
+                        raise RuntimeError("telegram_backup_not_confirmed")
                     log.info("Copia inicial publicada y fijada en el intento %d.", attempt)
                     break
                 except Exception as exc:

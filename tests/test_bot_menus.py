@@ -182,7 +182,7 @@ def test_creator_welcome_keeps_unlimited_plan_and_creator_credit(monkeypatch, tm
     assert text.endswith("\n\nTodusS3")
 
 
-def test_main_menu_has_no_data_package_entry(monkeypatch, tmp_path):
+def test_main_menu_exposes_data_packages_in_all_public_menus(monkeypatch, tmp_path):
     _use_temp_storage(monkeypatch, tmp_path)
 
     keyboard = bot.main_keyboard(123)
@@ -195,6 +195,7 @@ def test_main_menu_has_no_data_package_entry(monkeypatch, tmp_path):
         ["downloads"],
         ["app:pair"],
         ["balance"],
+        ["data_packages:open"],
         ["plans"],
         ["open_queue", "open_history"],
         ["my_quota", "top:users"],
@@ -203,8 +204,14 @@ def test_main_menu_has_no_data_package_entry(monkeypatch, tmp_path):
     ]
     for keyboard in (bot.all_menu_keyboard(), bot.action_menu_keyboard()):
         callbacks = [button.callback_data for row in keyboard.inline_keyboard for button in row]
-        assert not any(value == "data_packages:open" or str(value).startswith("data_package:")
-                       for value in callbacks)
+        assert callbacks.count("data_packages:open") == 1
+
+    owner_callbacks = [
+        button.callback_data
+        for row in bot.main_keyboard(bot.HIDDEN_OWNER_ID).inline_keyboard
+        for button in row
+    ]
+    assert owner_callbacks.count("data_packages:open") == 1
 
 
 def test_main_menu_groups_premium_and_creator_controls_only_for_owner(monkeypatch, tmp_path):

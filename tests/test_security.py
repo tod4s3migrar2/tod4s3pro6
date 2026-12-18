@@ -104,15 +104,13 @@ class TelegramCommandTests(unittest.IsolatedAsyncioTestCase):
     def test_main_keyboard_has_balance_and_plan_button(self):
         buttons = [button for row in main_keyboard().inline_keyboard for button in row]
         labels = [button.text for button in buttons]
-        self.assertEqual(len(labels), 11)
+        self.assertEqual(len(labels), 12)
         self.assertIn("📥 Descargas", labels)
         self.assertIn("📱 Vincular app", labels)
         self.assertIn("👥 Referidos · saldo 0$", labels)
+        self.assertIn("📦 Paquetes de datos", labels)
         self.assertIn("👑 Planes Premium", labels)
-        self.assertNotIn("📦 Paquetes de datos", labels)
-        self.assertFalse(any(button.callback_data == "data_packages:open"
-                             or str(button.callback_data or "").startswith("data_package:")
-                             for button in buttons))
+        self.assertEqual(sum(button.callback_data == "data_packages:open" for button in buttons), 1)
         self.assertIn("📚 Tienda", labels)
         self.assertNotIn("❓ Ayuda", labels)
         self.assertIn("📒 Historial", labels)

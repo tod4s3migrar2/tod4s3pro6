@@ -191,7 +191,7 @@ class DataPackageAndQuotaTests(unittest.TestCase):
         })
         application = SimpleNamespace(bot_data={})
         request = {"package_id": "1gb", "redemption_id": "sync-bridge-request"}
-        with patch.object(bot, "schedule_data_backup"):
+        with patch.object(bot, "schedule_data_backup") as schedule_backup:
             first, first_status = asyncio.run(bot.sync_app_task_request(
                 application, "redeem_data_package", user_id, request,
             ))
@@ -205,6 +205,38 @@ class DataPackageAndQuotaTests(unittest.TestCase):
         self.assertTrue(retry["duplicate"])
         self.assertEqual(first["data_package_credits"], 0)
         self.assertEqual(retry["data_package_credits"], 0)
+        self.assertEqual(schedule_backup.call_count, 2)
+
+    def test_backup_missing_destination_is_reported_only_once(self):
+        application = SimpleNamespace(bot_data={"telegram_backup_layout": object()})
+        with patch.object(bot, "configured_backup_chat_id", return_value=""), \
+             patch.object(bot.log, "error") as error:
+            bot.schedule_data_backup(application, "primer cambio")
+            bot.schedule_data_backup(application, "segundo cambio")
+        self.assertEqual(error.call_count, 1)
+        self.assertIn("TELEGRAM_BACKUP_CHAT_ID", error.call_args.args[0])
+
+    def test_backup_false_result_is_not_reported_as_success(self):
+        application = SimpleNamespace(
+            bot=SimpleNamespace(token="test-token"),
+            bot_data={"telegram_backup_layout": object()},
+        )
+
+        async def no_confirmation(*args, **kwargs):
+            return False
+
+        async def run_attempts():
+            for _ in range(2):
+                bot.schedule_data_backup(application, "test")
+                await application.bot_data["telegram_backup_pending_task"]
+
+        with patch.object(bot, "configured_backup_chat_id", return_value="-100123"), \
+             patch.object(bot, "backup_to_telegram", new=no_confirmation), \
+             patch.object(bot.log, "warning") as warning, \
+             patch.object(bot.log, "info") as info:
+            asyncio.run(run_attempts())
+        self.assertEqual(warning.call_count, 1)
+        self.assertFalse(any("completado" in call.args[0] for call in info.call_args_list))
 
 
 if __name__ == "__main__":
