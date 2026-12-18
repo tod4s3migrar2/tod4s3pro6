@@ -348,12 +348,47 @@ def premium_activation_status(user_id: int, device_id: str = "", expires_at: str
         record = _read().get("premium_activations", {}).get(str(int(user_id)))
         if not isinstance(record, dict) or not record.get("token_hash"):
             return "missing"
-        if str(record.get("expires_at", "")) != str(expires_at or ""):
+        record_expiry = str(record.get("expires_at", ""))
+        if expires_at is not None and record_expiry != str(expires_at):
             return "expired"
+        if record_expiry:
+            from datetime import datetime, timezone
+            try:
+                expiry = datetime.fromisoformat(record_expiry)
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return "expired"
+            if expiry <= datetime.now(timezone.utc):
+                return "expired"
         bound_device = str(record.get("device_id", ""))
         if bound_device and device_id and not secrets.compare_digest(bound_device, device_id):
             return "other_device"
         return "verified" if bound_device and record.get("verified_at") else "pending"
+
+
+def premium_activation_entitlement(user_id: int, device_id: str) -> dict[str, Any] | None:
+    """Return only a live, device-bound Premium grant, never its activation secret."""
+    with _LOCK:
+        record = _read().get("premium_activations", {}).get(str(int(user_id)))
+        if not isinstance(record, dict) or not record.get("token_hash") or not record.get("verified_at"):
+            return None
+        bound_device = str(record.get("device_id", ""))
+        device_id = str(device_id or "").strip()[:128]
+        if not bound_device or not device_id or not secrets.compare_digest(bound_device, device_id):
+            return None
+        expires_at = str(record.get("expires_at", ""))
+        if expires_at:
+            from datetime import datetime, timezone
+            try:
+                expiry = datetime.fromisoformat(expires_at)
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None
+            if expiry <= datetime.now(timezone.utc):
+                return None
+        return {"expires_at": expires_at}
 
 
 def claim_premium_activation_token(token: str, user_id: int, device_id: str,
@@ -372,8 +407,10 @@ def claim_premium_activation_token(token: str, user_id: int, device_id: str,
                 str(record.get("token_hash", "")), digest):
             return False, "invalid_token"
         token_expiry = str(record.get("expires_at", ""))
-        current_expiry = str(expires_at or "")
-        if token_expiry != current_expiry:
+        # The issued secret is the authority for this claim. When the profile
+        # checker is unavailable or reads a different plan snapshot, callers
+        # may omit expires_at; the grant's own expiry is still enforced below.
+        if expires_at is not None and token_expiry != str(expires_at):
             return False, "plan_changed"
         if token_expiry:
             from datetime import datetime, timezone

@@ -388,6 +388,67 @@ def test_premium_claim_http_endpoint_checks_active_plan_and_returns_verified_pro
         worker.join(timeout=2)
 
 
+def test_premium_claim_uses_issued_grant_when_plan_snapshot_is_stale(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync_api, "STATE_FILE", tmp_path / "sync_app.json")
+    expires = "2099-07-01T12:00:00+00:00"
+    pairing = sync_api.create_pairing_code(4343)
+    mobile_token = sync_api.consume_pairing_code(pairing, "device-4343")
+    code = sync_api.issue_premium_activation_token(4343, expires)
+    monkeypatch.setattr(web_store, "_PROFILE_CHECKER", lambda _user_id: {
+        "premium": False,
+        "plan": "free",
+        "expires": "",
+        "expires_at": "",
+        "days_remaining": None,
+    })
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_store.StoreHandler)
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    headers = {"Authorization": f"Bearer {mobile_token}", "Content-Type": "application/json"}
+    claim_request = Request(
+        f"{base}/api/app/premium/claim",
+        data=json.dumps({"token": code}).encode(),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urlopen(claim_request, timeout=3) as response:
+            claimed = json.loads(response.read())
+        profile_request = Request(f"{base}/api/app/profile", headers=headers)
+        with urlopen(profile_request, timeout=3) as response:
+            profile = json.loads(response.read())
+        assert claimed == {
+            "ok": True,
+            "verified": True,
+            "expires": "01/07/2099",
+            "premium": True,
+            "plan": "premium",
+        }
+        assert profile["premium"] is True
+        assert profile["premium_verified"] is True
+        assert profile["plan"] == "premium"
+        assert profile["expires"] == "01/07/2099"
+        assert sync_api.premium_activation_status(4343, "device-4343") == "verified"
+
+        monkeypatch.setattr(web_store, "_PROFILE_CHECKER", None)
+        with urlopen(profile_request, timeout=3) as response:
+            fallback_profile = json.loads(response.read())
+        assert fallback_profile["premium"] is True
+        assert fallback_profile["premium_verified"] is True
+        assert fallback_profile["plan"] == "premium"
+
+        assert sync_api.revoke_premium_activation(4343) is True
+        assert sync_api.premium_activation_entitlement(4343, "device-4343") is None
+        assert sync_api.claim_premium_activation_token(code, 4343, "device-4343") == (
+            False, "invalid_token",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+
+
 def test_premium_claim_http_endpoint_accepts_permanent_owner_plan(tmp_path, monkeypatch):
     monkeypatch.setattr(sync_api, "STATE_FILE", tmp_path / "sync_app.json")
     pairing = sync_api.create_pairing_code(7777)

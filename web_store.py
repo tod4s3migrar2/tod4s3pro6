@@ -12,6 +12,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from html import escape
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -71,6 +72,32 @@ _AI_ACCOUNT_REQUESTS: dict[str, list[float]] = {}
 _AI_ACCOUNT_DAILY_REQUESTS: dict[str, list[float]] = {}
 _AI_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
 _AI_REGISTER_ATTEMPTS: dict[str, list[float]] = {}
+
+
+def _profile_with_activation_grant(profile: dict, grant: dict) -> dict:
+    """Overlay a validated, live, device-bound activation on a stale plan snapshot."""
+    result = dict(profile) if isinstance(profile, dict) else {}
+    expires_at = str(grant.get("expires_at", ""))
+    result.update({
+        "premium": True,
+        "plan": "owner" if result.get("plan") == "owner" else "premium",
+        "expires_at": expires_at,
+    })
+    if expires_at:
+        try:
+            expiry = datetime.fromisoformat(expires_at)
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            result["expires"] = expiry.strftime("%d/%m/%Y")
+            remaining = expiry - datetime.now(timezone.utc)
+            result["days_remaining"] = max(0, remaining.days + (1 if remaining.seconds > 0 else 0))
+        except ValueError:
+            result["expires"] = ""
+            result["days_remaining"] = None
+    else:
+        result["expires"] = ""
+        result["days_remaining"] = None
+    return result
 
 
 def configure_store_runtime(
@@ -1401,21 +1428,27 @@ class StoreHandler(SimpleHTTPRequestHandler):
                 self._json_response(error, status)
                 return
             user_id = int(identity["user_id"])
+            activation_grant = sync_api.premium_activation_entitlement(
+                user_id, identity["device_id"],
+            )
             checker = _PROFILE_CHECKER
-            if checker is None:
+            profile = None
+            if checker is not None:
+                try:
+                    candidate = checker(user_id)
+                    if (isinstance(candidate, dict)
+                            and isinstance(candidate.get("premium"), bool)
+                            and isinstance(candidate.get("plan"), str)
+                            and candidate["plan"]):
+                        profile = candidate
+                except Exception:
+                    pass
+            if profile is None and activation_grant is None:
                 self._json_response({"ok": False, "error": "profile_unavailable"}, 503)
                 return
-            try:
-                profile = checker(user_id)
-                if (not isinstance(profile, dict)
-                        or not isinstance(profile.get("premium"), bool)
-                        or not isinstance(profile.get("plan"), str)
-                        or not profile["plan"]):
-                    raise ValueError("invalid_profile")
-            except Exception:
-                self._json_response({"ok": False, "error": "profile_unavailable"}, 503)
-                return
-            premium_verified = profile.get("plan") == "owner" or (
+            if activation_grant:
+                profile = _profile_with_activation_grant(profile or {}, activation_grant)
+            premium_verified = bool(activation_grant) or profile.get("plan") == "owner" or (
                 profile.get("premium") is True
                 and sync_api.premium_activation_status(
                     user_id, identity["device_id"], profile.get("expires_at", ""),
@@ -1905,31 +1938,33 @@ class StoreHandler(SimpleHTTPRequestHandler):
                 return
         if parsed.path == "/api/app/premium/claim":
             identity = sync_api.app_identity_for_token(token)
-            checker = _PROFILE_CHECKER
             if identity is None:
                 self._json_response({"ok": False, "error": "unauthorized"}, 401)
                 return
-            if checker is None:
-                self._json_response({"ok": False, "error": "profile_unavailable"}, 503)
+            # Codes are issued only by the administrator for an active plan.
+            # Verify that grant directly rather than re-reading a potentially
+            # stale plan file from a separate bot/API process.
+            ok, error = sync_api.claim_premium_activation_token(
+                body.get("token", ""), identity["user_id"], identity["device_id"],
+            )
+            if not ok:
+                status = 403 if error in {"invalid_token", "device_mismatch"} else 409
+                self._json_response({"ok": False, "error": error}, status)
                 return
-            try:
-                profile = checker(identity["user_id"])
-                if (not isinstance(profile, dict) or profile.get("premium") is not True
-                        or profile.get("plan") not in {"premium", "owner"}):
-                    self._json_response({"ok": False, "error": "premium_not_active"}, 409)
-                    return
-                expires_at = profile.get("expires_at", "")
-                ok, error = sync_api.claim_premium_activation_token(
-                    body.get("token", ""), identity["user_id"],
-                    identity["device_id"], expires_at,
-                )
-                if not ok:
-                    status = 403 if error in {"invalid_token", "device_mismatch"} else 409
-                    self._json_response({"ok": False, "error": error}, status)
-                    return
-            except Exception:
-                self._json_response({"ok": False, "error": "profile_unavailable"}, 503)
+            grant = sync_api.premium_activation_entitlement(identity["user_id"], identity["device_id"])
+            if grant is None:
+                self._json_response({"ok": False, "error": "activation_expired"}, 409)
                 return
+            profile = {}
+            checker = _PROFILE_CHECKER
+            if checker is not None:
+                try:
+                    candidate = checker(identity["user_id"])
+                    if isinstance(candidate, dict):
+                        profile = candidate
+                except Exception:
+                    pass
+            profile = _profile_with_activation_grant(profile, grant)
             self._json_response({
                 "ok": True, "verified": True,
                 "expires": str(profile.get("expires", ""))[:32],
