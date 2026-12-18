@@ -60,7 +60,7 @@ public final class DownloadKeepAliveService extends Service {
         PendingIntent contentIntent = PendingIntent.getActivity(this, 8811, openApp, flags);
         Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CHANNEL_ID) : new Notification.Builder(this);
-        builder.setSmallIcon(R.drawable.ic_download_arrow)
+        builder.setSmallIcon(R.drawable.ic_active_download)
                 .setContentTitle(count == 1 ? "Descarga en curso" : count + " descargas en curso")
                 .setContentText(percent >= 0 ? "Tod4S3 Sync · " + Math.min(100, percent) + "% completado"
                         : "Tod4S3 Sync · descargando en segundo plano")

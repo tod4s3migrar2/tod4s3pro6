@@ -114,7 +114,7 @@ def test_group_release_is_sent_only_to_the_group(monkeypatch):
         "data": release_bytes,
     }
 
-    async def fake_latest_android_release(_application):
+    async def fake_latest_android_release(_application, **_kwargs):
         return release
 
     monkeypatch.setattr(bot, "latest_android_release", fake_latest_android_release)
@@ -161,7 +161,7 @@ def test_failed_apk_attachment_replies_without_markup_or_github_link(monkeypatch
         "data": release_bytes,
     }
 
-    async def fake_latest_android_release(_application):
+    async def fake_latest_android_release(_application, **_kwargs):
         return release
 
     monkeypatch.setattr(bot, "latest_android_release", fake_latest_android_release)

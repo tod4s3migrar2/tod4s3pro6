@@ -75,7 +75,7 @@ class RequestedFeatureTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1]
                  / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
         plans = source.split("private void showPlansStep", 1)[1].split("private LinearLayout planOffer", 1)[0]
-        self.assertIn("← Volver a mis archivos", plans)
+        self.assertIn('secondaryButton("Volver a mis archivos")', plans)
         self.assertIn("planStatus = statusText(accountPlanStatusText())", plans)
         self.assertIn('dashboardPlanStatusText = text(accountPlanShortLabel(), 16, true)', source)
         self.assertIn('text(verifiedPremium ? "DISPONIBLE" : "TU PLAN"', plans)
@@ -90,53 +90,49 @@ class RequestedFeatureTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1]
                  / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
         chat = source.split("private void showAiChat", 1)[1].split("private void renderAiConversation", 1)[0]
-        self.assertIn("← Volver", chat)
+        self.assertIn('back.setContentDescription("Volver")', chat)
         self.assertIn("new LinearLayout.LayoutParams(-1, 0, 1f)", chat)
-        self.assertIn("chatPanel.setMinimumHeight(dp(190))", chat)
-        self.assertIn('primaryButton("➤")', chat)
+        self.assertIn("aiConversationScroll.setFillViewport(true)", chat)
+        self.assertIn('newChat.setContentDescription("Nuevo chat")', chat)
         self.assertNotIn("addHomeTabs(page, false, true)", chat)
         self.assertNotIn("Ver planes y ofertas", chat)
-
     def test_android_ai_displays_support_faqs_and_sends_the_selected_prompt(self):
         source = (Path(__file__).resolve().parents[1]
                  / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
-        chat = source.split("private void showAiChat", 1)[1].split("private void setAiActivityState", 1)[0]
-        render = source.split("private void renderAiConversation", 1)[1].split("private void addAiFaqRow", 1)[0]
-        self.assertIn('"Preguntas frecuentes", "Limpiar conversación"', chat)
-        self.assertIn("showAiFaqDialog()", chat)
-        self.assertIn("if (!aiChatMessages.isEmpty())", render)
-        self.assertIn('addAiFaqRow(welcome, 0, 1)', render)
-        self.assertIn('addAiFaqRow(welcome, 2, 3)', render)
-        self.assertIn('addAiFaqRow(welcome, 4, 5)', render)
+        chat = source.split("private void showAiChat", 1)[1].split("private void renderAiConversation", 1)[0]
+        options = source.split("private void showAiChatOptions", 1)[1].split("private void addAiFaqRow", 1)[0]
+        faq = source.split("private void showAiFaqDialog", 1)[1].split("private void sendAiQuickQuestion", 1)[0]
+        self.assertIn("newChat.setOnClickListener(this::showAiChatOptions)", chat)
+        self.assertIn('text("Preguntas frecuentes"', options)
+        self.assertIn("showAiFaqDialog()", options)
+        self.assertIn("sendAiQuickQuestion(AI_FAQ_PROMPTS[index])", faq)
+        self.assertIn("sendAiMessage()", source.split("private void sendAiQuickQuestion", 1)[1].split("private void startAiVoiceInput", 1)[0])
         for label in ("No se actualiza", "No se instala", "Fallan descargas",
                       "La IA no responde", "No llega el código", "La app va lenta"):
             self.assertIn(label, source)
-        quick_send = source.split("private void sendAiQuickQuestion", 1)[1].split("private void showAiHelp", 1)[0]
-        self.assertIn("sendAiMessage()", quick_send)
         self.assertIn('"/api/app/ai/chat"', source)
-
     def test_android_ai_keyboard_resizes_and_preserves_scroll_after_ime_closes(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
         manifest = (root / "sync-app/app/src/main/AndroidManifest.xml").read_text()
         self.assertIn('android:windowSoftInputMode="adjustResize|stateAlwaysHidden"', manifest)
         self.assertIn("if (aiKeyboardWasVisible && !keyboardVisible && showingAiChat)", source)
-        self.assertIn("appScroll.requestLayout()", source)
-        self.assertNotIn("appScroll.scrollTo(0, 0)", source)
-        self.assertIn('aiSendButton.setText("➤")', source)
+        self.assertIn("appRoot.requestLayout()", source)
+        self.assertIn("appScroll.setOnScrollChangeListener", source)
+        chat = source.split("private void showAiChat", 1)[1].split("private void renderAiConversation", 1)[0]
+        self.assertIn("aiSendButton.setImageResource(R.drawable.ic_send)", chat)
         self.assertNotIn('aiSendButton.setText("Enviar")', source)
-
     def test_android_ai_chat_copies_responses_persists_and_clears_history(self):
         source = (Path(__file__).resolve().parents[1]
-                 / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
-        self.assertIn('text("⧉  Copiar", 11, true)', source)
+                  / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
+        self.assertIn("copy.setImageResource(R.drawable.ic_content_copy)", source)
+        self.assertIn('copy.setContentDescription("Copiar respuesta")', source)
         self.assertIn("copyAiMessage(message.content)", source)
         self.assertIn('PREF_AI_CHAT_HISTORY = "ai_chat_history_v1"', source)
         self.assertIn("loadAiChatHistory();", source)
         self.assertIn("persistAiChatHistory();", source)
         self.assertIn('"Limpiar conversación"', source)
         self.assertIn("aiChatMessages.clear()", source)
-
     def test_android_update_checks_github_manifest_and_verifies_download_before_install(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
@@ -287,29 +283,30 @@ class RequestedFeatureTests(unittest.TestCase):
                   / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
         drawer = source.split("private void showNavigationDrawer", 1)[1].split("private void addDrawerRow", 1)[0]
         fabs = source.split("private void showDashboardFab", 1)[1].split("private void requestToDusBalance", 1)[0]
-        self.assertIn("int appWindowHeight = appRoot == null ? 0 : appRoot.getHeight()", drawer)
+        self.assertIn("getWindowVisibleDisplayFrame(visibleFrame)", drawer)
         self.assertIn("drawerScroll.setFillViewport(true)", drawer)
-        self.assertIn("new PopupWindow(drawerScroll, drawerWidth, drawerHeight, true)", drawer)
-        self.assertIn("popup.showAtLocation(appRoot, Gravity.TOP | Gravity.START, dp(12), dp(8))", drawer)
+        self.assertIn("new PopupWindow(panel, Math.max(dp(300)", drawer)
+        self.assertIn("drawerHeight, true)", drawer)
+        self.assertIn("popup.showAtLocation(appRoot, Gravity.TOP | Gravity.START, dp(12), statusInset + dp(8))", drawer)
         self.assertIn('addDrawerSectionHeader(rows, "Planes Premium")', drawer)
         self.assertIn('addDrawerSectionHeader(rows, "Tienda del administrador")', drawer)
-        self.assertIn('"Tienda", "Publicaciones exclusivas del administrador"', drawer)
+        self.assertIn('"Tienda", "Publicaciones del administrador"', drawer)
         self.assertIn('addDrawerSectionHeader(rows, "Ayuda y soporte")', drawer)
         self.assertIn('label.setSingleLine(true)', source)
         self.assertIn('toDusTab ? "Todo sincronizado" : "Tu lista está limpia"', source)
-        self.assertIn('accountPlanShortLabel()', drawer)
+        self.assertIn('premiumActive ? "Premium activo" : "Plan gratuito"', drawer)
         self.assertNotIn("fefefelix", drawer)
-        self.assertIn('addIconTab(tabs, "Todo", R.drawable.ic_inbox_delivery', source)
-        self.assertIn('addIconTab(tabs, "Descargas activas", R.drawable.ic_active_download', source)
-        self.assertIn('addIconTab(tabs, "Completadas", R.drawable.ic_completed_check', source)
+        self.assertIn('addIconTab(tabs, "Todo: entregas ToDus", R.drawable.ic_inbox_delivery', source)
+        self.assertIn('addIconTab(tabs, "Descargas guardadas", R.drawable.ic_download_arrow', source)
         self.assertIn('R.drawable.ic_ai_sparkle', source)
         self.assertIn("dashboardFab = null", fabs)
         self.assertNotIn('text("＋"', fabs)
-        self.assertIn("dp(98)", fabs)
+        self.assertIn("dp(84)", fabs)
         self.assertIn("roundRect(surfaceColor(), 18, borderColor())", source)
         self.assertIn("box.setElevation(dp(3))", source)
         active_tasks = source.split("private int renderToDusDownloadTasks()", 1)[1].split("private LinearLayout toDusDownloadTaskCard", 1)[0]
-        self.assertIn('"completed".equals(dashboardFilter)', active_tasks)
+        self.assertIn('if ("all".equals(dashboardFilter)) return 0;', active_tasks)
+        self.assertIn('if (task.state.equals("done")) continue;', active_tasks)
         start_download = source.split("private boolean startToDusDownload", 1)[1].split("private void runToDusDownload", 1)[0]
         self.assertIn("refreshBackgroundDownloadNotification(true)", start_download)
         notification = source.split("private void refreshBackgroundDownloadNotification", 1)[1].split("private void requestNotificationPermissionIfNeeded", 1)[0]
@@ -346,6 +343,22 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn("cachedStorePurchasePoints", render)
         self.assertIn("Saldo de referidos:", render)
 
+    def test_android_data_packages_live_in_compact_store_grid_not_drawer(self):
+        source = (Path(__file__).resolve().parents[1]
+                  / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
+        render = source.split("private void renderStoreCatalog", 1)[1].split("private JSONArray defaultReferralDataPackages", 1)[0]
+        packages = source.split("private void renderStoreDataPackages", 1)[1].split("private boolean isStoreFileProduct", 1)[0]
+        drawer = source.split("private void showNavigationDrawer", 1)[1].split("private void addDrawerRow", 1)[0]
+        self.assertIn("storeDataPackagesBox", render)
+        self.assertIn("renderStoreDataPackages(storeDataPackagesBox, current)", render)
+        self.assertIn("column = (column + 1) % 3", packages)
+        self.assertIn('"100 MB", "200 MB", "300 MB", "400 MB", "1 GB", "2 GB", "3 GB", "5 GB", "10 GB"', source)
+        self.assertIn('int[] costs = {1, 2, 3, 4, 5, 6, 8, 10, 15}', source)
+        self.assertIn('"Faltan " + (cost - dataPackageCredits)', packages)
+        self.assertIn("redeemReferralDataPackage(packageId, packageName)", packages)
+        self.assertNotIn("Paquetes de datos", drawer)
+        self.assertNotIn("showDataPackagesStep(true)", source)
+
     def test_android_wallpaper_tracks_selected_theme_and_downloads_run_foreground(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
@@ -361,7 +374,7 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn('applyWallpaperBackground()', reset_wallpaper)
         self.assertIn('wallpaperScrim.setBackgroundColor', source)
         self.assertIn('isDarkTheme() ? Color.BLACK : Color.WHITE', source)
-        self.assertIn('Color.rgb(21, 23, 35)', source)
+        self.assertIn("Math.max(0, Math.min(75, dim))", source)
         self.assertIn('"#D51F2A"', source)
         self.assertIn('refreshBackgroundDownloadNotification(true)', source)
         self.assertIn('refreshBackgroundDownloadNotification(false)', source)
@@ -411,32 +424,32 @@ class RequestedFeatureTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1]
                   / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
         chat = source.split("private void showAiChat", 1)[1].split("private void renderAiConversation", 1)[0]
-        render = source.split("private void renderAiConversation", 1)[1].split("private void copyAiMessage", 1)[0]
-        self.assertIn('helpOrb.setContentDescription("Help Me: abrir consejos para usar AiTod4S3")', render)
+        render = source.split("private void renderAiConversation", 1)[1].split("private void showAiChatOptions", 1)[0]
+        self.assertIn('orb.setContentDescription("Help Me: abrir consejos para usar AiTod4S3")', render)
         self.assertIn('"HELP ME  ·  TOCA LA BURBUJA"', render)
-        self.assertIn("helpOrb.setElevation(dp(16))", render)
-        self.assertIn("Gravity.CENTER", chat)
+        self.assertIn("orb.setElevation(dp(16))", render)
+        self.assertIn("Gravity.CENTER_HORIZONTAL", render)
         self.assertIn("private void showAiHelp()", source)
         self.assertIn("Math.max(0, aiConversationBox.getHeight() - aiConversationScroll.getHeight())", render)
-        self.assertNotIn("aiConversationScroll.fullScroll(View.FOCUS_DOWN)", source)
-        self.assertNotIn("appScroll.scrollTo(0, 0)", source)
-
+        self.assertIn("wasAtBottom ? maxScroll", render)
+        self.assertNotIn("aiConversationScroll.fullScroll(View.FOCUS_DOWN)", render)
+        self.assertIn("appScroll.setOnScrollChangeListener", chat)
     def test_android_ai_voice_mode_reads_new_replies_and_can_be_turned_off(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
         manifest = (root / "sync-app/app/src/main/AndroidManifest.xml").read_text()
         chat = source.split("private void showAiChat", 1)[1].split("private void renderAiConversation", 1)[0]
         self.assertIn('PREF_AI_VOICE_MODE = "ai_voice_mode_v1"', source)
-        self.assertIn('aiVoiceToggle.setText("La IA responde hablando")', chat)
+        self.assertIn('aiVoiceToggle.setText("La IA me habla")', chat)
         self.assertIn('aiVoiceToggle.setOnCheckedChangeListener((button, enabled) -> setAiVoiceMode(enabled))', chat)
         self.assertIn('prefs.getBoolean(PREF_AI_VOICE_MODE, false)', chat)
-        self.assertIn('speakAiReply(reply)', source)
+        self.assertIn('speakAiReply(finalReply)', source)
         self.assertIn('new java.util.Locale("es", "CU")', source)
         self.assertIn('TextToSpeech.QUEUE_FLUSH', source)
         self.assertIn('aiTextToSpeech.stop()', source)
         self.assertIn('aiTextToSpeech.shutdown()', source)
-        self.assertIn('aiChatStatus.setText("●  PREPARANDO TU RESPUESTA")', source)
-        self.assertIn('AiTod4S3 está escribiendo…', source)
+        self.assertIn('aiChatStatus.setText("PREPARANDO VOZ EN ESPAÑOL")', source)
+        self.assertIn('Preparando voz en español…', source)
         self.assertIn('AiTod4S3 está hablando…', source)
         self.assertIn('setOnUtteranceProgressListener', source)
         self.assertIn('aiVoiceAnimators', source)
@@ -470,7 +483,7 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn('"USO DE DATOS · PLAN ACTIVO"', source)
         self.assertIn('"DATOS USADOS · PREMIUM ILIMITADO"', source)
         self.assertIn('"Consumo de datos ilimitado · este plan no tiene un porcentaje máximo."', plans)
-        self.assertIn("dp(20), dp(22), dp(20), dp(26)", page)
+        self.assertIn("dp(20), dp(18), dp(20), dp(26)", page)
         self.assertIn("subtitleText.setTextSize(13)", page)
 
     def test_web_homepage_is_the_ai_chat_and_not_the_old_storefront(self):
@@ -492,8 +505,9 @@ class RequestedFeatureTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1]
                   / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
         page = source.split("private LinearLayout createStepPage", 1)[1].split("private FrameLayout accountMenuButton", 1)[0]
-        self.assertIn("(activeStep == 0 || relinkingBotAccount)", page)
-        self.assertIn("brandHeader.addView(accountMenuButton())", page)
+        self.assertNotIn("accountMenuButton()", page)
+        self.assertNotIn("brandHeader.addView(accountMenuButton())", page)
+        self.assertIn("if (activeStep > 0) addProgress(page, activeStep)", page)
 
     def test_android_active_downloads_open_their_tab_show_a_badge_and_notify(self):
         root = Path(__file__).resolve().parents[1]
@@ -504,7 +518,7 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn('showDashboard("active", true)', to_dus_start)
         self.assertIn('"Descargas activas".equals(description)', source)
         self.assertIn("updateDashboardTabsBadge()", dashboard)
-        self.assertIn('"all".equals(dashboardFilter) || "completed".equals(dashboardFilter)', source)
+        self.assertIn('"all".equals(dashboardFilter) || "active".equals(dashboardFilter)', source)
         self.assertIn('builder.setSmallIcon(R.drawable.ic_active_download)', service)
         self.assertIn('setContentTitle(count == 1 ? "Descarga en curso"', service)
 
@@ -526,14 +540,14 @@ class RequestedFeatureTests(unittest.TestCase):
         splash = source.split("private void showAnimatedLaunchSplash", 1)[1].split("private void applyWallpaperBackground", 1)[0]
         destroy = source.split("@Override protected void onDestroy()", 1)[1].split("super.onDestroy()", 1)[0]
         self.assertIn("showAnimatedLaunchSplash();", source.split("private void buildUi()", 1)[1])
-        self.assertIn("R.mipmap.ic_launcher", splash)
+        self.assertIn("R.drawable.ic_launch_logo", splash)
         self.assertIn("setIndeterminateTintList", splash)
         self.assertIn("handler.postDelayed(dismissLaunchSplashRunnable, 5_180L)", splash)
         self.assertIn("showPendingSplashUpdate()", splash)
         self.assertIn("setDuration(900L)", splash)
         self.assertIn("launchSplashLogoFloat.start()", splash)
         self.assertIn("stopLaunchSplashAnimations()", splash)
-        self.assertIn('"SINCRONIZA · DESCARGA · DISFRUTA"', splash)
+        self.assertIn('"S  Y  N  C"', splash)
         self.assertIn("appRoot.removeView(overlay)", splash)
         self.assertIn("launchSplashOverlay", destroy)
         self.assertIn('android:name=".MainActivity"', manifest)

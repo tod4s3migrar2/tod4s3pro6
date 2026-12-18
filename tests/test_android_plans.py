@@ -21,6 +21,7 @@ class PlansScreenRegressionTests(unittest.TestCase):
             r'"[^"]+",\s*"([^"]+)"\)', plans,
         )
         self.assertEqual(offers, [
+            ("Premium 5 días", "100 CUP", "Premium 5 días · 100 CUP"),
             ("Premium 15 días", "250 CUP", "Premium 15 días · 250 CUP"),
             ("Premium 20 días", "300 CUP", "Premium 20 días · 300 CUP"),
             ("Premium 30 días", "500 CUP", "Premium 30 días · 500 CUP"),

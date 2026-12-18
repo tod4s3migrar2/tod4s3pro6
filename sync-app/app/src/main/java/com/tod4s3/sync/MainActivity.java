@@ -211,6 +211,7 @@ public final class MainActivity extends ComponentActivity {
     private View wallpaperScrim;
     private LinearLayout currentPage;
     private JSONArray cachedStoreCatalog;
+    private LinearLayout storeDataPackagesBox;
     private int cachedStoreBalance;
     private int cachedStoreReferrals;
     private int cachedStoreReferralEarned;
@@ -2043,14 +2044,6 @@ public final class MainActivity extends ComponentActivity {
         free.setPadding(dp(15), dp(14), dp(15), dp(14));
         page.addView(free, margin(0, 14, 0, 14));
 
-        if (token != null && !token.isEmpty()) {
-            Button dataPackages = secondaryButton("Paquetes de datos por referidos");
-            dataPackages.setOnClickListener(v -> {
-                showDataPackagesStep(true);
-                refreshAccountProfile();
-            });
-            page.addView(dataPackages, margin(0, 0, 0, 14));
-        }
         page.addView(text("Planes Premium", 19, true), margin(0, 2, 0, 3));
         page.addView(bodyText("Descargas ilimitadas mientras el plan esté activo."), margin(0, 0, 0, 9));
         page.addView(bodyText("Premium también incluye cola prioritaria, reintentos automáticos y hasta 3 descargas en paralelo."), margin(0, 0, 0, 9));
@@ -2079,74 +2072,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void showDataPackagesStep(boolean animated) {
-        showingPlansPage = false;
-        LinearLayout page = createStepPage(0, "Paquetes por referidos", "Canjea referidos válidos por cuota adicional.");
-        page.setTag("tod4s3_data_packages");
-        Button back = secondaryButton("Volver a planes y ofertas");
-        back.setOnClickListener(v -> showPlansStep(true));
-        page.addView(back, margin(0, 10, 0, 12));
-
-        if (token == null || token.isEmpty()) {
-            page.addView(bodyText("Vincula tu cuenta con el bot de Telegram para consultar tus referidos y canjear paquetes."), margin(0, 0, 0, 10));
-            Button linkAccount = primaryButton("Vincular cuenta");
-            linkAccount.setOnClickListener(v -> showBotStep(true));
-            page.addView(linkAccount, margin(0, 0, 0, 12));
-            showPage(page, animated);
-            return;
-        }
-
-        LinearLayout balanceCard = card();
-        balanceCard.setPadding(dp(15), dp(14), dp(15), dp(14));
-        balanceCard.addView(text("Referidos disponibles para canjear", 17, true));
-        balanceCard.addView(bodyText(dataPackageCredits + (dataPackageCredits == 1 ? " referido válido disponible" : " referidos válidos disponibles")), margin(0, 5, 0, 0));
-        balanceCard.addView(bodyText("Cuota extra vigente: " + formatBytes(dataBonusRemainingBytes)), margin(0, 4, 0, 0));
-        page.addView(balanceCard, margin(0, 0, 0, 12));
-
-        JSONArray packages = referralDataPackages == null ? new JSONArray() : referralDataPackages;
-        if (packages.length() == 0) {
-            String[] ids = {"100mb", "200mb", "300mb", "400mb", "1gb", "2gb", "3gb", "5gb", "10gb"};
-            String[] labels = {"100 MB", "200 MB", "300 MB", "400 MB", "1 GB", "2 GB", "3 GB", "5 GB", "10 GB"};
-            long[] sizes = {100L, 200L, 300L, 400L, 1024L, 2L * 1024L, 3L * 1024L, 5L * 1024L, 10L * 1024L};
-            int[] costs = {1, 2, 3, 4, 5, 6, 8, 10, 15};
-            for (int i = 0; i < ids.length; i++) {
-                JSONObject item = new JSONObject();
-                try {
-                    item.put("id", ids[i]);
-                    item.put("name", labels[i]);
-                    item.put("bytes", sizes[i] * 1024L * 1024L);
-                    item.put("referrals", costs[i]);
-                    packages.put(item);
-                } catch (Exception ignored) { }
-            }
-        }
-        for (int i = 0; i < packages.length(); i++) {
-            JSONObject item = packages.optJSONObject(i);
-            if (item == null) continue;
-            String id = item.optString("id", "").trim();
-            String name = item.optString("name", "").trim();
-            long bytes = Math.max(0L, item.optLong("bytes", 0L));
-            int referrals = Math.max(0, item.optInt("referrals", 0));
-            if (id.isEmpty() || name.isEmpty() || bytes <= 0L || referrals <= 0) continue;
-            LinearLayout itemCard = card();
-            itemCard.setPadding(dp(14), dp(13), dp(14), dp(13));
-            TextView title = text(name, 17, true);
-            title.setTextColor(Color.rgb(255, 211, 107));
-            itemCard.addView(title);
-            itemCard.addView(bodyText(formatBytes(bytes) + " de cuota adicional · requiere " + referrals
-                    + (referrals == 1 ? " referido válido" : " referidos válidos")), margin(0, 4, 0, 0));
-            Button redeem = primaryButton("Canjear " + name);
-            boolean enoughReferrals = dataPackageCredits >= referrals;
-            if (!enoughReferrals) {
-                redeem.setEnabled(false);
-                redeem.setAlpha(0.55f);
-                redeem.setText("Faltan " + (referrals - dataPackageCredits) + " referidos");
-            }
-            redeem.setOnClickListener(v -> redeemReferralDataPackage(id, name));
-            itemCard.addView(redeem, margin(0, 10, 0, 0));
-            page.addView(itemCard, margin(0, 0, 0, 9));
-        }
-        page.addView(bodyText("Cada referido válido cuenta una sola vez y aporta un referido para canjear. Este catálogo no utiliza puntos de compra ni saldo monetario."), margin(0, 5, 0, 12));
-        showPage(page, animated);
+        showStoreStep(animated);
     }
 
     private void redeemReferralDataPackage(String packageId, String packageName) {
@@ -2194,9 +2120,7 @@ public final class MainActivity extends ComponentActivity {
                     }
                     Toast.makeText(this, result.optBoolean("duplicate", false)
                             ? "Este canje ya estaba aplicado" : "Paquete canjeado correctamente", Toast.LENGTH_LONG).show();
-                    if (currentPage != null && "tod4s3_data_packages".equals(currentPage.getTag())) {
-                        showDataPackagesStep(false);
-                    }
+                    if (viewingStorePage) showStoreStep(false);
                     refreshAccountProfile();
                 });
             } catch (Exception e) {
@@ -2955,6 +2879,7 @@ public final class MainActivity extends ComponentActivity {
                 });
             }
         }, "store-catalog").start();
+        refreshAccountProfile();
     }
 
     private void renderStoreCatalog(LinearLayout page, TextView balanceText, TextView balanceDetails,
@@ -2968,6 +2893,10 @@ public final class MainActivity extends ComponentActivity {
         filters.removeAllViews();
         filters.setVisibility(View.GONE);
         products.removeAllViews();
+        storeDataPackagesBox = new LinearLayout(this);
+        storeDataPackagesBox.setOrientation(LinearLayout.VERTICAL);
+        products.addView(storeDataPackagesBox, margin(0, 2, 0, 14));
+        renderStoreDataPackages(storeDataPackagesBox, current);
         int shown = 0;
         if (catalog != null) for (int i = 0; i < catalog.length(); i++) {
             JSONObject item = catalog.optJSONObject(i);
@@ -2976,6 +2905,100 @@ public final class MainActivity extends ComponentActivity {
             products.addView(buildStoreProductCard(item, current), margin(0, 0, 0, 12));
         }
         if (shown == 0) products.addView(bodyText("No hay productos disponibles."), margin(0, 10, 0, 8));
+    }
+
+    private JSONArray defaultReferralDataPackages() {
+        JSONArray packages = new JSONArray();
+        String[] ids = {"100mb", "200mb", "300mb", "400mb", "1gb", "2gb", "3gb", "5gb", "10gb"};
+        String[] labels = {"100 MB", "200 MB", "300 MB", "400 MB", "1 GB", "2 GB", "3 GB", "5 GB", "10 GB"};
+        long[] sizes = {100L, 200L, 300L, 400L, 1024L, 2L * 1024L, 3L * 1024L, 5L * 1024L, 10L * 1024L};
+        int[] costs = {1, 2, 3, 4, 5, 6, 8, 10, 15};
+        for (int i = 0; i < ids.length; i++) {
+            JSONObject item = new JSONObject();
+            try {
+                item.put("id", ids[i]);
+                item.put("name", labels[i]);
+                item.put("bytes", sizes[i] * 1024L * 1024L);
+                item.put("referrals", costs[i]);
+                packages.put(item);
+            } catch (Exception ignored) { }
+        }
+        return packages;
+    }
+
+    private void renderStoreDataPackages(LinearLayout container, String current) {
+        if (container == null || current == null || !current.equals(token)) return;
+        container.removeAllViews();
+        TextView heading = text("Paquetes por referidos", 16, true);
+        heading.setTextColor(Color.rgb(255, 211, 107));
+        container.addView(heading, margin(0, 2, 0, 2));
+        TextView summary = bodyText(dataPackageCredits + (dataPackageCredits == 1
+                ? " referido disponible · cuota extra " : " referidos disponibles · cuota extra ")
+                + formatBytes(dataBonusRemainingBytes));
+        summary.setTextSize(11);
+        container.addView(summary, margin(0, 0, 0, 8));
+
+        JSONArray packages = referralDataPackages == null || referralDataPackages.length() == 0
+                ? defaultReferralDataPackages() : referralDataPackages;
+        LinearLayout row = null;
+        int column = 0;
+        for (int i = 0; i < packages.length(); i++) {
+            JSONObject item = packages.optJSONObject(i);
+            if (item == null) continue;
+            String id = item.optString("id", "").trim();
+            String name = item.optString("name", "").trim();
+            long bytes = Math.max(0L, item.optLong("bytes", 0L));
+            int cost = Math.max(0, item.optInt("referrals", 0));
+            if (id.isEmpty() || name.isEmpty() || bytes <= 0L || cost <= 0) continue;
+            if (column == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                container.addView(row, margin(0, 0, 0, 5));
+            }
+            final String packageId = id;
+            final String packageName = name;
+            final boolean available = dataPackageCredits >= cost;
+            LinearLayout tile = new LinearLayout(this);
+            tile.setOrientation(LinearLayout.VERTICAL);
+            tile.setGravity(Gravity.CENTER);
+            tile.setPadding(dp(4), dp(8), dp(4), dp(7));
+            tile.setBackground(roundRect(available ? Color.argb(220, 35, 48, 53) : Color.argb(195, 30, 34, 43),
+                    12, available ? Color.argb(115, 87, 195, 156) : Color.argb(65, 205, 216, 240)));
+            TextView size = text(name, 13, true);
+            size.setGravity(Gravity.CENTER);
+            size.setMaxLines(1);
+            tile.addView(size, new LinearLayout.LayoutParams(-1, -2));
+            TextView price = bodyText(cost + (cost == 1 ? " referido" : " referidos"));
+            price.setGravity(Gravity.CENTER);
+            price.setTextSize(9);
+            tile.addView(price, margin(0, 2, 0, 0));
+            TextView status = text(available ? "Canjear" : "Faltan " + (cost - dataPackageCredits), 10, true);
+            status.setGravity(Gravity.CENTER);
+            status.setTextColor(available ? Color.rgb(122, 229, 183) : Color.rgb(173, 180, 194));
+            tile.addView(status, margin(0, 2, 0, 0));
+            tile.setContentDescription(name + ", requiere " + cost + " referidos"
+                    + (available ? ", disponible para canjear" : ", faltan " + (cost - dataPackageCredits) + " referidos"));
+            tile.setOnClickListener(v -> {
+                if (dataPackageCredits < cost) {
+                    Toast.makeText(this, "Te faltan " + (cost - dataPackageCredits) + " referidos", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                redeemReferralDataPackage(packageId, packageName);
+            });
+            LinearLayout.LayoutParams tileParams = new LinearLayout.LayoutParams(0, -2, 1f);
+            tileParams.setMargins(dp(2), dp(2), dp(2), dp(2));
+            row.addView(tile, tileParams);
+            column = (column + 1) % 3;
+        }
+        if (column != 0 && row != null) {
+            while (column++ < 3) {
+                View spacer = new View(this);
+                row.addView(spacer, new LinearLayout.LayoutParams(0, dp(2), 1f));
+            }
+        }
+        TextView note = bodyText("Cada referido válido cuenta una sola vez.");
+        note.setTextSize(10);
+        container.addView(note, margin(0, 2, 0, 0));
     }
 
     private boolean isStoreFileProduct(JSONObject item) {
@@ -4910,10 +4933,6 @@ public final class MainActivity extends ComponentActivity {
 
         addDrawerSectionHeader(rows, "Planes Premium");
         addDrawerRow(rows, null, "", "Planes y ofertas", "Ver opciones y precios", () -> showPlansStep(true));
-        if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Paquetes de datos", "Canjear referidos por cuota extra", () -> {
-            showDataPackagesStep(true);
-            refreshAccountProfile();
-        });
         addDrawerSectionHeader(rows, "Tienda del administrador");
         if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Tienda", "Publicaciones del administrador", () -> showStoreStep(true));
         if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Enlace de referidos", "Copiar o compartir tu enlace", this::showReferralLink);
@@ -5765,6 +5784,10 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout identity = new LinearLayout(this);
         identity.setGravity(Gravity.CENTER_VERTICAL);
         FrameLayout brandOrb = createAiOrb(dp(34), false);
+        brandOrb.setContentDescription("Help Me: abrir consejos para usar AiTod4S3");
+        brandOrb.setOnClickListener(v -> showAiHelp());
+        brandOrb.setElevation(dp(16));
+        if (animated) animatePop(brandOrb);
         LinearLayout.LayoutParams orbParams = new LinearLayout.LayoutParams(dp(34), dp(34));
         orbParams.setMargins(0, 0, dp(9), 0);
         identity.addView(brandOrb, orbParams);
@@ -5904,11 +5927,6 @@ public final class MainActivity extends ComponentActivity {
             if (showingAiChat && scrollY != 0) appScroll.scrollTo(0, 0);
         });
         showPage(page, animated);
-        appRoot.post(() -> {
-            if (showingAiChat && aiConversationScroll != null) {
-                aiConversationScroll.fullScroll(View.FOCUS_DOWN);
-            }
-        });
     }
 
     private FrameLayout createAiOrb(int size, boolean large) {
@@ -6178,12 +6196,20 @@ public final class MainActivity extends ComponentActivity {
 
     private void renderAiConversation() {
         if (aiConversationBox == null || aiConversationScroll == null) return;
+        final int previousScrollY = aiConversationScroll.getScrollY();
+        final int previousMaxScroll = Math.max(0,
+                aiConversationBox.getHeight() - aiConversationScroll.getHeight());
+        final boolean wasAtBottom = previousMaxScroll - previousScrollY <= dp(28);
         aiConversationBox.removeAllViews();
         aiChatThinkingBubbleLabel = null;
         if (aiChatMessages.isEmpty()) {
             aiConversationBox.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
             FrameLayout orb = createAiOrb(dp(140), true);
             aiLargeOrb = orb;
+            orb.setContentDescription("Help Me: abrir consejos para usar AiTod4S3");
+            orb.setClickable(true);
+            orb.setElevation(dp(16));
+            orb.setOnClickListener(v -> showAiHelp());
             aiConversationBox.addView(orb, new LinearLayout.LayoutParams(dp(140), dp(140)));
             TextView title = text("Hola, soy AiTod4S3", 27, true);
             title.setGravity(Gravity.CENTER);
@@ -6192,6 +6218,11 @@ public final class MainActivity extends ComponentActivity {
             subtitle.setGravity(Gravity.CENTER);
             subtitle.setTextSize(14);
             aiConversationBox.addView(subtitle, margin(0, 0, 0, 22));
+            TextView helpHint = text("HELP ME  ·  TOCA LA BURBUJA", 11, true);
+            helpHint.setGravity(Gravity.CENTER);
+            helpHint.setTextColor(Color.rgb(255, 154, 168));
+            helpHint.setOnClickListener(v -> showAiHelp());
+            aiConversationBox.addView(helpHint, margin(0, 0, 0, 10));
             String[] labels = {"Descargas", "Registro", "Actualización", "Errores comunes"};
             String[] hints = {"Mi descarga no avanza", "Vincular con el bot", "Instalar la última versión", "Soluciones rápidas"};
             LinearLayout grid = new LinearLayout(this);
@@ -6280,7 +6311,10 @@ public final class MainActivity extends ComponentActivity {
         if (aiChatRequestInFlight && !thinkingPanelAdded) {
             aiConversationBox.addView(buildAiThinkingPanel(), margin(0, 0, 0, 10));
         }
-        aiConversationScroll.post(() -> aiConversationScroll.scrollTo(0, Math.max(0, aiConversationBox.getHeight() - aiConversationScroll.getHeight())));
+        aiConversationScroll.post(() -> {
+            int maxScroll = Math.max(0, aiConversationBox.getHeight() - aiConversationScroll.getHeight());
+            aiConversationScroll.scrollTo(0, wasAtBottom ? maxScroll : Math.min(previousScrollY, maxScroll));
+        });
     }
 
     private void showAiChatOptions(View anchor) {
@@ -8637,8 +8671,8 @@ public final class MainActivity extends ComponentActivity {
                     if (planStatus != null) planStatus.setText(accountPlanStatusText());
                     updateDashboardPlanCard();
                     updateFreeQuotaPanel();
-                    if (currentPage != null && "tod4s3_data_packages".equals(currentPage.getTag())) {
-                        showDataPackagesStep(false);
+                    if (viewingStorePage && storeDataPackagesBox != null) {
+                        renderStoreDataPackages(storeDataPackagesBox, current);
                     }
                     if (accessRestored) {
                         showUnbannedScreen();

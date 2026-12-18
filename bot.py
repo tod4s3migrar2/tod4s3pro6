@@ -7087,7 +7087,7 @@ async def send_latest_app_release(update: Update, context: ContextTypes.DEFAULT_
     message = update.effective_message
     chat = update.effective_chat
     user = update.effective_user
-    if not message or not chat or not user:
+    if not message or not chat or not user or not is_app_support_group(chat):
         return None
     try:
         release = await latest_android_release(context.application, max_bytes=200 * MIB)
@@ -7190,7 +7190,7 @@ async def send_app_support_answer(update: Update, context: ContextTypes.DEFAULT_
     message = update.effective_message
     chat = update.effective_chat
     user = update.effective_user
-    if not message or not chat or not user:
+    if not message or not chat or not user or not is_app_support_group(chat):
         return
     markup = app_support_keyboard(context.application.bot_data.get("bot_username"))
     await message.reply_text(answer, reply_markup=markup, disable_web_page_preview=True)
@@ -7202,8 +7202,7 @@ async def handle_app_support_keywords(update: Update, context: ContextTypes.DEFA
     chat = update.effective_chat
     if not message or not user or not chat or getattr(user, "is_bot", False):
         return
-    is_group = getattr(chat, "type", None) in {"group", "supergroup"}
-    if not is_group:
+    if not is_app_support_group(chat):
         return
 
     intent = classify_app_support_intent(message.text or "")
