@@ -44,12 +44,17 @@ _STORE_CATALOG: Callable[[], list[dict]] | None = None
 _STORE_APP_CATALOG: Callable[[], list[dict]] | None = None
 _STORE_BALANCE: Callable[[int], int] | None = None
 _STORE_CASH_ORDER: Callable[[int, str, str, str | None, str, bool], dict | None] | None = None
+_STORE_APP_PREMIUM_ORDER: Callable[[int, str, str, str | None, str, str], dict | None] | None = None
+_STORE_APP_PREMIUM_ORDER_NOTIFIER: Callable[[dict], bool] | None = None
 _STORE_REDEEM: Callable[[int, str, str, str | None, str], tuple[bool, str, dict | None, int]] | None = None
 _STORE_CASH_ORDER_NOTIFIER: Callable[[dict], bool] | None = None
 _STORE_DELIVER_ORDER: Callable[[dict], bool] | None = None
 _STORE_ORDERS: Callable[[int], list[dict]] | None = None
 _STORE_ORDER: Callable[[int, str], dict | None] | None = None
 _REFERRAL_LINK_CHECKER: Callable[[int], str] | None = None
+_RESELLER_STATUS_CHECKER: Callable[[int], dict] | None = None
+_RESELLER_APPLICATION_SUBMITTER: Callable[[int, str, str, str, str], tuple[dict | None, str]] | None = None
+_RESELLER_APPLICATION_NOTIFIER: Callable[[dict], bool] | None = None
 _STORE_DOWNLOAD_KEYS: dict[str, tuple[int, str, float]] = {}
 _APP_TASK_BRIDGE_LOCK = Lock()
 _AI_RATE_LOCK = Lock()
@@ -105,12 +110,24 @@ def configure_store_runtime(
     deliver_order: Callable[[dict], bool] | None = None,
     cash_order_notifier: Callable[[dict], bool] | None = None,
     referral_link_checker: Callable[[int], str] | None = None,
+    reseller_status_checker: Callable[[int], dict] | None = None,
+    reseller_application_submitter: Callable[[int, str, str, str, str], tuple[dict | None, str]] | None = None,
+    reseller_application_notifier: Callable[[dict], bool] | None = None,
+    app_premium_order_creator: Callable[[int, str, str, str | None, str, str], dict | None] | None = None,
+    app_premium_order_notifier: Callable[[dict], bool] | None = None,
 ) -> None:
     """Attach store operations to the running bot loop after the HTTP server starts."""
     global _STORE_DELIVER_ORDER, _STORE_CASH_ORDER_NOTIFIER, _REFERRAL_LINK_CHECKER
+    global _RESELLER_STATUS_CHECKER, _RESELLER_APPLICATION_SUBMITTER, _RESELLER_APPLICATION_NOTIFIER
+    global _STORE_APP_PREMIUM_ORDER, _STORE_APP_PREMIUM_ORDER_NOTIFIER
     _STORE_DELIVER_ORDER = deliver_order
     _STORE_CASH_ORDER_NOTIFIER = cash_order_notifier
     _REFERRAL_LINK_CHECKER = referral_link_checker
+    _RESELLER_STATUS_CHECKER = reseller_status_checker
+    _RESELLER_APPLICATION_SUBMITTER = reseller_application_submitter
+    _RESELLER_APPLICATION_NOTIFIER = reseller_application_notifier
+    _STORE_APP_PREMIUM_ORDER = app_premium_order_creator
+    _STORE_APP_PREMIUM_ORDER_NOTIFIER = app_premium_order_notifier
 
 
 class _AIClientStreamDisconnected(Exception):
@@ -1296,6 +1313,49 @@ class StoreHandler(SimpleHTTPRequestHandler):
             except Exception:
                 self._json_response({"ok": False, "error": "store_unavailable"}, 503)
             return
+        if path == "/api/app/reseller/status":
+            authorization = self.headers.get("Authorization", "")
+            token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+            identity, error, status = _authorize_app_token(token)
+            if error:
+                self._json_response(error, status)
+                return
+            if _RESELLER_STATUS_CHECKER is None:
+                self._json_response({"ok": False, "error": "reseller_unavailable"}, 503)
+                return
+            try:
+                result = _RESELLER_STATUS_CHECKER(int(identity["user_id"]))
+                result = result if isinstance(result, dict) else {}
+                application = result.get("application") if isinstance(result.get("application"), dict) else None
+                reseller = result.get("reseller") if isinstance(result.get("reseller"), dict) else None
+                safe_application = ({key: str(application.get(key) or "")[:80]
+                                     for key in ("id", "name", "status", "created_at", "updated_at")
+                                     if key in application} if application else None)
+                safe_reseller = None
+                if reseller and reseller.get("status") in {"approved", "suspended"}:
+                    safe_reseller = {"status": str(reseller.get("status"))}
+                    for key in ("commission_percent", "balance_cup", "total_earned_cup", "total_paid_cup"):
+                        try:
+                            safe_reseller[key] = max(0, min(10_000_000_000, int(reseller.get(key, 0) or 0)))
+                        except (TypeError, ValueError):
+                            safe_reseller[key] = 0
+                    if reseller.get("approved_at"):
+                        safe_reseller["approved_at"] = str(reseller["approved_at"])[:40]
+                rate = result.get("default_commission_percent", 20)
+                try:
+                    rate = max(1, min(50, int(rate)))
+                except (TypeError, ValueError):
+                    rate = 20
+                link = str(result.get("reseller_link") or "")
+                if not re.fullmatch(r"https://t\.me/[A-Za-z0-9_]{5,32}\?start=rv_\d{1,20}", link):
+                    link = ""
+                self._json_response({"ok": True, "application": safe_application,
+                                     "reseller": safe_reseller,
+                                     "default_commission_percent": rate,
+                                     "reseller_link": link})
+            except Exception:
+                self._json_response({"ok": False, "error": "reseller_unavailable"}, 503)
+            return
         if path == "/api/app/store/photo":
             authorization = self.headers.get("Authorization", "")
             token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
@@ -1621,7 +1681,8 @@ class StoreHandler(SimpleHTTPRequestHandler):
             "/api/app/download", "/api/app/data-packages/redeem",
             "/api/app/tasks/cancel", "/api/app/cloud/clear",
             "/api/app/premium/claim", "/api/app/support", "/api/app/ai/chat", "/api/app/ai/chat/stream",
-            "/api/app/store/order", "/api/app/store/redeem",
+            "/api/app/store/order", "/api/app/store/redeem", "/api/app/premium/order",
+            "/api/app/reseller/apply",
             "/api/app/nikudaria/agent",
             "/api/app/update-decline", "/api/app/device-status", "/api/app/compress",
             "/api/app/announcements/respond", "/api/app/announcements/dismiss",
@@ -1764,6 +1825,38 @@ class StoreHandler(SimpleHTTPRequestHandler):
             return
         token = self.headers.get("Authorization", "")
         token = token[7:].strip() if token.lower().startswith("bearer ") else ""
+        if parsed.path == "/api/app/reseller/apply":
+            identity, error, status = _authorize_app_token(token)
+            if error:
+                self._json_response(error, status)
+                return
+            if _RESELLER_APPLICATION_SUBMITTER is None:
+                self._json_response({"ok": False, "error": "reseller_unavailable"}, 503)
+                return
+            values = [body.get(key, "") for key in ("name", "contact", "proposal", "request_id")]
+            if any(not isinstance(value, str) for value in values):
+                self._json_response({"ok": False, "error": "invalid_application"}, 400)
+                return
+            application, result = _RESELLER_APPLICATION_SUBMITTER(
+                int(identity["user_id"]), values[0], values[1], values[2], values[3],
+            )
+            if result == "created" and application and _RESELLER_APPLICATION_NOTIFIER:
+                try:
+                    _RESELLER_APPLICATION_NOTIFIER(application)
+                except Exception:
+                    pass
+            if result in {"created", "replay", "already_pending"}:
+                safe_application = {key: application.get(key) for key in
+                                    ("id", "name", "status", "created_at")} if isinstance(application, dict) else None
+                self._json_response({"ok": True, "status": result, "application": safe_application},
+                                    201 if result == "created" else 200)
+            elif result == "already_reseller":
+                self._json_response({"ok": False, "error": result}, 409)
+            elif result == "storage_error":
+                self._json_response({"ok": False, "error": result}, 503)
+            else:
+                self._json_response({"ok": False, "error": result or "invalid_application"}, 400)
+            return
         if parsed.path == "/api/app/announcements/respond":
             identity, error, status = _authorize_app_token(token)
             if error:
@@ -1974,6 +2067,48 @@ class StoreHandler(SimpleHTTPRequestHandler):
                 "premium": True,
                 "plan": str(profile.get("plan", "premium")),
             })
+            return
+        if parsed.path == "/api/app/premium/order":
+            identity = sync_api.app_identity_for_token(token)
+            if identity is None:
+                self._json_response({"ok": False, "error": "unauthorized"}, 401)
+                return
+            if _STORE_APP_PREMIUM_ORDER is None or _STORE_APP_PREMIUM_ORDER_NOTIFIER is None:
+                self._json_response({"ok": False, "error": "premium_order_unavailable"}, 503)
+                return
+            plan_id = body.get("plan_id", "")
+            method = body.get("method", "")
+            request_id = body.get("request_id", "")
+            name = body.get("name", "Usuario")
+            username = body.get("username", "")
+            if (not all(isinstance(value, str) for value in
+                        (plan_id, method, request_id, name, username))
+                    or not re.fullmatch(r"premium-[A-Za-z0-9_-]{1,40}", plan_id)
+                    or method not in {"Transfermóvil", "Saldo móvil"}
+                    or not re.fullmatch(r"[a-f0-9]{32}", request_id)):
+                self._json_response({"ok": False, "error": "invalid_premium_order"}, 400)
+                return
+            try:
+                order = _STORE_APP_PREMIUM_ORDER(
+                    int(identity["user_id"]), plan_id, name[:80], username[:64], method, request_id,
+                )
+            except Exception:
+                order = None
+            if not isinstance(order, dict):
+                self._json_response({"ok": False, "error": "order_unavailable"}, 409)
+                return
+            notified = False
+            if not order.get("_idempotent_replay"):
+                try:
+                    notified = bool(_STORE_APP_PREMIUM_ORDER_NOTIFIER(order))
+                except Exception:
+                    notified = False
+            self._json_response({
+                "ok": True, "order_id": str(order.get("id", "")),
+                "status": str(order.get("status", "awaiting_receipt")),
+                "amount_cup": int(order.get("amount_cup", 0) or 0),
+                "notified": notified,
+            }, 200 if order.get("_idempotent_replay") else 201)
             return
         if parsed.path in {"/api/app/store/order", "/api/app/store/redeem"}:
             identity = sync_api.app_identity_for_token(token)

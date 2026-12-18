@@ -214,6 +214,41 @@ def test_mobile_cash_order_uses_manual_bot_payment_flow(app_server, monkeypatch)
     assert notified == [order]
 
 
+def test_mobile_premium_order_is_authenticated_and_sent_for_admin_review(app_server, monkeypatch):
+    created, notified = [], []
+    order = {
+        "id": "premium-order-1", "user_id": 4242, "status": "awaiting_receipt",
+        "amount_cup": 500, "reseller_user_id": 777, "reseller_commission_percent": 20,
+        "reseller_commission_cup": 100,
+    }
+
+    def create(user_id, plan_id, name, username, method, request_id):
+        created.append((user_id, plan_id, name, username, method, request_id))
+        return order
+
+    monkeypatch.setattr(web_store, "_STORE_APP_PREMIUM_ORDER", create)
+    monkeypatch.setattr(
+        web_store, "_STORE_APP_PREMIUM_ORDER_NOTIFIER",
+        lambda value: notified.append(value) or True,
+    )
+    with urlopen(_authorized(f"{app_server}/api/app/premium/order", "POST", {
+        "plan_id": "premium-30", "name": "Ana", "username": "ana",
+        "method": "Transfermóvil", "request_id": "c" * 32,
+    }), timeout=3) as response:
+        payload = json.loads(response.read())
+        assert response.status == 201
+
+    assert payload == {
+        "ok": True, "order_id": "premium-order-1", "status": "awaiting_receipt",
+        "amount_cup": 500, "notified": True,
+    }
+    assert created == [(4242, "premium-30", "Ana", "ana", "Transfermóvil", "c" * 32)]
+    assert notified == [order]
+    with pytest.raises(HTTPError) as unauthenticated:
+        urlopen(Request(f"{app_server}/api/app/premium/order", data=b"{}", method="POST"), timeout=3)
+    assert unauthenticated.value.code == 401
+
+
 def test_mobile_cash_order_fully_covered_by_points_delivers_once_on_idempotent_retry(app_server, monkeypatch):
     order = {
         "id": "order-free", "user_id": 4242, "item_id": "file-free", "status": "processing",
@@ -268,3 +303,44 @@ def test_mobile_redemption_does_not_charge_when_delivery_bridge_is_unavailable(a
 
     assert unavailable.value.code == 503
     assert charged == []
+
+
+def test_reseller_status_is_authenticated_and_returns_only_safe_fields(app_server, monkeypatch):
+    called = []
+    monkeypatch.setattr(web_store, "_RESELLER_STATUS_CHECKER", lambda user_id: called.append(user_id) or {
+        "application": {"id": "a" * 16, "name": "Ana", "status": "pending", "contact": "private"},
+        "reseller": None, "default_commission_percent": 7, "reseller_link": "https://evil.example/steal",
+        "private_data": "secret",
+    })
+    with urlopen(_authorized(f"{app_server}/api/app/reseller/status"), timeout=3) as response:
+        payload = json.loads(response.read())
+    assert payload["ok"] is True
+    assert called == [4242]
+    assert payload["application"] == {"id": "a" * 16, "name": "Ana", "status": "pending"}
+    assert payload["default_commission_percent"] == 7
+    assert payload["reseller_link"] == ""
+    assert "private_data" not in payload
+    with pytest.raises(HTTPError) as unauthenticated:
+        urlopen(f"{app_server}/api/app/reseller/status", timeout=3)
+    assert unauthenticated.value.code == 401
+
+
+def test_reseller_application_uses_token_identity_and_notifies_only_new_application(app_server, monkeypatch):
+    submitted, notified = [], []
+
+    def submit(user_id, name, contact, proposal, request_id):
+        submitted.append((user_id, name, contact, proposal, request_id))
+        return {"id": "f" * 16, "name": name, "status": "pending", "created_at": "now"}, "created"
+
+    monkeypatch.setattr(web_store, "_RESELLER_APPLICATION_SUBMITTER", submit)
+    monkeypatch.setattr(web_store, "_RESELLER_APPLICATION_NOTIFIER", lambda row: notified.append(row) or True)
+    with urlopen(_authorized(f"{app_server}/api/app/reseller/apply", "POST", {
+        "user_id": 999999, "name": "Ana", "contact": "@ana",
+        "proposal": "Quiero vender a mis clientes", "request_id": "a" * 32,
+    }), timeout=3) as response:
+        payload = json.loads(response.read())
+        assert response.status == 201
+    assert payload["ok"] is True
+    assert submitted == [(4242, "Ana", "@ana", "Quiero vender a mis clientes", "a" * 32)]
+    assert len(notified) == 1
+    assert "contact" not in payload["application"]

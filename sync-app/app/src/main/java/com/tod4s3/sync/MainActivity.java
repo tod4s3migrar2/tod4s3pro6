@@ -2395,6 +2395,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void openPremiumRequest(String selectedPlan, JSONObject storeProduct) {
+        final String premiumRequestId = UUID.randomUUID().toString().replace("-", "").toLowerCase(java.util.Locale.ROOT);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(18), dp(18), dp(18), dp(16));
@@ -2475,13 +2476,39 @@ public final class MainActivity extends ComponentActivity {
             String message = premiumRequestMessage(selectedPlan, nameInput, usernameInput, paymentChoice, transfer, paymentError, storeProduct);
             if (message == null) return;
             dialog.dismiss();
-            chooseReceiptAndShare(message);
+            if (storeProduct == null) {
+                if (token == null || token.isEmpty()) {
+                    Toast.makeText(this, "Vincula tu cuenta de Telegram antes de solicitar Premium para registrar el pedido.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String payment = paymentChoice.getCheckedRadioButtonId() == transfer.getId()
+                        ? "Transfermóvil" : "Saldo móvil";
+                submitAppPremiumOrder(selectedPlan, nameInput.getText().toString().trim(),
+                        usernameInput.getText().toString().trim(), payment, premiumRequestId,
+                        orderId -> chooseReceiptAndShare(message + "\n\nID del pedido: " + orderId
+                                + "\nAdjunta aquí el comprobante para que el administrador lo revise."));
+            } else {
+                chooseReceiptAndShare(message);
+            }
         });
         directChat.setOnClickListener(v -> {
             String message = premiumRequestMessage(selectedPlan, nameInput, usernameInput, paymentChoice, transfer, paymentError, storeProduct);
             if (message == null) return;
             dialog.dismiss();
-            showPremiumAdminChooser(message);
+            if (storeProduct == null) {
+                if (token == null || token.isEmpty()) {
+                    Toast.makeText(this, "Vincula tu cuenta de Telegram antes de solicitar Premium para registrar el pedido.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String payment = paymentChoice.getCheckedRadioButtonId() == transfer.getId()
+                        ? "Transfermóvil" : "Saldo móvil";
+                submitAppPremiumOrder(selectedPlan, nameInput.getText().toString().trim(),
+                        usernameInput.getText().toString().trim(), payment, premiumRequestId,
+                        orderId -> showPremiumAdminChooser(message + "\n\nPedido registrado: " + orderId
+                                + "\nAdjunta el comprobante para que el administrador verifique el pago."));
+            } else {
+                showPremiumAdminChooser(message);
+            }
         });
         close.setOnClickListener(v -> dialog.dismiss());
         dialog.show();
@@ -2496,6 +2523,39 @@ public final class MainActivity extends ComponentActivity {
             params.dimAmount = 0.78f;
             window.setAttributes(params);
         }
+    }
+
+    private void submitAppPremiumOrder(String selectedPlan, String customerName, String telegramUsername,
+                                      String paymentMethod, String requestId,
+                                      java.util.function.Consumer<String> onCreated) {
+        Matcher planMatcher = Pattern.compile("Premium\\s+(\\d+)\\s+días").matcher(selectedPlan);
+        if (!planMatcher.find()) {
+            Toast.makeText(this, "No se pudo identificar el plan Premium.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String planId = "premium-" + planMatcher.group(1);
+        String currentToken = token == null ? "" : token;
+        new Thread(() -> {
+            try {
+                JSONObject payload = new JSONObject()
+                        .put("plan_id", planId)
+                        .put("name", customerName)
+                        .put("username", telegramUsername)
+                        .put("method", paymentMethod)
+                        .put("request_id", requestId);
+                JSONObject result = request("POST", "/api/app/premium/order", payload.toString(), currentToken);
+                String orderId = result.optString("order_id", "").trim();
+                if (!result.optBoolean("ok", false) || orderId.isEmpty()) {
+                    throw new IllegalStateException("No se confirmó el registro del pedido.");
+                }
+                handler.post(() -> onCreated.accept(orderId));
+            } catch (Exception e) {
+                android.util.Log.w(LOG_TAG, "No se pudo registrar el pedido Premium de APK", e);
+                handler.post(() -> Toast.makeText(this,
+                        "No se pudo registrar el pedido. Comprueba tu conexión e inténtalo de nuevo.",
+                        Toast.LENGTH_LONG).show());
+            }
+        }, "Tod4S3PremiumOrder").start();
     }
 
     private void showPremiumAdminChooser(String message) {
@@ -2880,6 +2940,106 @@ public final class MainActivity extends ComponentActivity {
             }
         }, "store-catalog").start();
         refreshAccountProfile();
+    }
+
+    private void showResellerProgram(boolean animated) {
+        if (token == null || token.isEmpty()) { showBotStep(true); return; }
+        final String currentToken = token;
+        LinearLayout page = createStepPage(0, "Programa de revendedores",
+                "Solicita acceso para vender productos. Las comisiones son independientes de referidos y puntos.");
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), dp(16), dp(16), dp(18));
+        content.setBackground(roundRect(Color.argb(220, 24, 29, 40), 20, Color.argb(70, 205, 216, 240)));
+        TextView statusLine = bodyText("Consultando tu estado…");
+        statusLine.setTextColor(Color.WHITE);
+        content.addView(statusLine);
+        TextView linkLine = bodyText("");
+        linkLine.setTextColor(Color.rgb(255, 211, 107));
+        linkLine.setTextIsSelectable(true);
+        content.addView(linkLine, margin(0, 8, 0, 0));
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        EditText applicantName = input("Nombre", android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        EditText contact = input("Contacto (opcional)", android.text.InputType.TYPE_CLASS_TEXT);
+        EditText proposal = input("Cómo planeas vender (10–500 caracteres)",
+                android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                        | android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        proposal.setMinLines(3);
+        proposal.setGravity(Gravity.TOP | Gravity.START);
+        form.addView(applicantName, margin(0, 12, 0, 0));
+        form.addView(contact, margin(0, 10, 0, 0));
+        form.addView(proposal, margin(0, 10, 0, 0));
+        Button submit = secondaryButton("Enviar solicitud");
+        form.addView(submit, margin(0, 12, 0, 0));
+        content.addView(form, margin(0, 8, 0, 0));
+        page.addView(content, margin(0, 16, 0, 20));
+        showPage(page, animated);
+
+        submit.setOnClickListener(v -> {
+            final String nameValue = applicantName.getText().toString().trim();
+            final String contactValue = contact.getText().toString().trim();
+            final String proposalValue = proposal.getText().toString().trim();
+            if (nameValue.length() < 2 || proposalValue.length() < 10 || proposalValue.length() > 500) {
+                Toast.makeText(this, "Completa el nombre y una propuesta de 10 a 500 caracteres.", Toast.LENGTH_LONG).show();
+                return;
+            }
+            submit.setEnabled(false);
+            new Thread(() -> {
+                try {
+                    JSONObject body = new JSONObject().put("name", nameValue).put("contact", contactValue)
+                            .put("proposal", proposalValue)
+                            .put("request_id", java.util.UUID.randomUUID().toString().replace("-", ""));
+                    request("POST", "/api/app/reseller/apply", body.toString(), currentToken);
+                    runOnUiThread(() -> {
+                        if (!currentToken.equals(token)) return;
+                        Toast.makeText(this, "Solicitud enviada para revisión.", Toast.LENGTH_LONG).show();
+                        showResellerProgram(false);
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> {
+                        submit.setEnabled(true);
+                        Toast.makeText(this, "No se pudo enviar la solicitud. Comprueba tu conexión.", Toast.LENGTH_LONG).show();
+                    });
+                }
+            }, "reseller-application").start();
+        });
+
+        new Thread(() -> {
+            try {
+                JSONObject result = request("GET", "/api/app/reseller/status", "", currentToken);
+                JSONObject application = result.optJSONObject("application");
+                JSONObject reseller = result.optJSONObject("reseller");
+                String link = result.optString("reseller_link", "").trim();
+                runOnUiThread(() -> {
+                    if (!currentToken.equals(token) || currentPage != page) return;
+                    boolean active = reseller != null && "approved".equals(reseller.optString("status"));
+                    boolean suspended = reseller != null && "suspended".equals(reseller.optString("status"));
+                    boolean pending = application != null && "pending".equals(application.optString("status"));
+                    if (active) {
+                        statusLine.setText("Aprobado · Comisión " + reseller.optInt("commission_percent", 0)
+                                + "% · Saldo " + reseller.optInt("balance_cup", 0) + " CUP · Generado "
+                                + reseller.optInt("total_earned_cup", 0) + " CUP");
+                        form.setVisibility(View.GONE);
+                        linkLine.setText(link.isEmpty() ? "Enlace personal no disponible." : "Enlace personal:\n" + link);
+                    } else if (suspended) {
+                        statusLine.setText("Cuenta suspendida. Contacta al administrador.");
+                        form.setVisibility(View.GONE);
+                    } else if (pending) {
+                        statusLine.setText("Solicitud recibida · En revisión por el administrador.");
+                        form.setVisibility(View.GONE);
+                    } else {
+                        statusLine.setText(application != null && "rejected".equals(application.optString("status"))
+                                ? "Solicitud rechazada · Puedes volver a aplicar." : "Aún no has enviado una solicitud.");
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (currentPage == page) statusLine.setText("No se pudo consultar el estado. Comprueba tu conexión.");
+                });
+            }
+        }, "reseller-status").start();
     }
 
     private void renderStoreCatalog(LinearLayout page, TextView balanceText, TextView balanceDetails,
@@ -4936,6 +5096,7 @@ public final class MainActivity extends ComponentActivity {
         addDrawerSectionHeader(rows, "Tienda del administrador");
         if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Tienda", "Publicaciones del administrador", () -> showStoreStep(true));
         if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Enlace de referidos", "Copiar o compartir tu enlace", this::showReferralLink);
+        if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Programa de revendedores", "Solicitar acceso y consultar comisiones", () -> showResellerProgram(true));
         addDrawerSectionHeader(rows, "Archivos y descargas");
         addDrawerRow(rows, null, "", "Archivos de ToDus", "Entregas del bot", () -> showDashboard("all", true));
         addDrawerRow(rows, null, "", "Descargas", "Archivos guardados en el teléfono", () -> showDashboard("completed", true));

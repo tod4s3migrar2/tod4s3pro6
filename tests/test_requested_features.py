@@ -343,6 +343,18 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn("cachedStorePurchasePoints", render)
         self.assertIn("Saldo de referidos:", render)
 
+    def test_android_reseller_program_is_separate_from_referrals_and_points(self):
+        source = (Path(__file__).resolve().parents[1]
+                  / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
+        drawer = source.split("private void showNavigationDrawer", 1)[1].split("private void addDrawerRow", 1)[0]
+        program = source.split("private void showResellerProgram", 1)[1].split("private void renderStoreCatalog", 1)[0]
+        self.assertIn('"Programa de revendedores"', drawer)
+        self.assertIn('"Solicitar acceso y consultar comisiones"', drawer)
+        self.assertIn('"/api/app/reseller/status"', program)
+        self.assertIn('"/api/app/reseller/apply"', program)
+        self.assertIn('"Enlace personal:', program)
+        self.assertIn("Las comisiones son independientes de referidos y puntos.", program)
+
     def test_android_data_packages_live_in_compact_store_grid_not_drawer(self):
         source = (Path(__file__).resolve().parents[1]
                   / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()

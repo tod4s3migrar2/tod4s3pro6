@@ -647,3 +647,118 @@ class StoreHandlerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(order["buyer_name"], "Cliente")
             self.assertEqual(order["user_id"], 7654321)
             self.assertEqual(order["buyer_phone"], "5350911221")
+
+
+def test_reseller_commission_is_separate_and_credited_once_only_on_delivery(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    reseller_id, buyer_id, referrer_id = 7001, 8002, 9003
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {
+        str(buyer_id): {"referred_by": referrer_id, "reseller_referred_by": reseller_id, "balance": 55},
+    }})
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
+        "user_id": reseller_id, "status": "approved", "commission_percent": 10,
+        "balance_cup": 0, "total_earned_cup": 0, "total_paid_cup": 0,
+    }}})
+    product_id = bot.store_create_product("tg", "pack.zip", "Producto", 255, 25)
+
+    order = bot.store_create_cash_order(buyer_id, product_id, "Comprador", "buyer")
+    assert order["reseller_user_id"] == reseller_id
+    assert order["reseller_commission_percent"] == 10
+    assert order["reseller_commission_cup"] == 26
+    assert order["amount_referral"] == 0
+    assert bot.get_user_balance(buyer_id) == 55
+    assert bot.store_reseller_public_status(reseller_id)["reseller"]["balance_cup"] == 0
+
+    bot.store_update_order(order["id"], status="receipt_received")
+    assert bot.store_reseller_public_status(reseller_id)["reseller"]["balance_cup"] == 0
+    bot.store_update_order(order["id"], status="delivered")
+    bot.store_update_order(order["id"], status="delivered")
+
+    profile = bot.store_reseller_public_status(reseller_id)["reseller"]
+    ledger = bot._load_json(bot.STORE_DATA_FILE)["reseller_commission_ledger"]
+    assert profile["balance_cup"] == 26
+    assert profile["total_earned_cup"] == 26
+    assert len(ledger) == 1
+    assert bot.store_order(order["id"])["reseller_commission_credited"] is True
+    assert bot.reseller_link(reseller_id, "Tod4S3Bot").endswith("?start=rv_7001")
+    assert bot.referral_link(referrer_id, "Tod4S3Bot").endswith("?start=ref_9003")
+
+
+def test_apk_premium_reseller_split_requires_admin_verified_delivery(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    reseller_id, buyer_id = 7001, 8002
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {str(buyer_id): {
+        "referred_by": 9003, "reseller_referred_by": reseller_id,
+    }}})
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
+        "user_id": reseller_id, "status": "approved", "commission_percent": 20,
+        "balance_cup": 0, "total_earned_cup": 0, "total_paid_cup": 0,
+    }}})
+
+    rejected = bot.store_create_app_premium_cash_order(
+        buyer_id, "premium-30", "Comprador", "buyer", "Transfermóvil", "a" * 32,
+    )
+    assert rejected["amount_cup"] == 500
+    assert rejected["status"] == "awaiting_receipt"
+    assert rejected["payment_source"] == "apk"
+    assert rejected["reseller_user_id"] == reseller_id
+    assert rejected["reseller_commission_percent"] == 20
+    assert rejected["reseller_commission_cup"] == 100
+    assert rejected["amount_referral"] == 0
+    assert bot.store_reseller_public_status(reseller_id)["reseller"]["balance_cup"] == 0
+    bot.store_update_order(rejected["id"], status="rejected", rejected_by=77)
+    assert bot.store_reseller_public_status(reseller_id)["reseller"]["balance_cup"] == 0
+    assert bot._load_json(bot.STORE_DATA_FILE).get("reseller_commission_ledger", {}) == {}
+
+    approved = bot.store_create_app_premium_cash_order(
+        buyer_id, "premium-30", "Comprador", "buyer", "Transfermóvil", "b" * 32,
+    )
+    notice = bot.store_order_notice_text(approved)
+    assert "7001" in notice
+    assert "100 CUP" in notice and "20%" in notice
+    assert "400 CUP" in notice
+    monkeypatch.setattr(bot, "store_admin_ids", lambda: [999])
+    mock_bot = SimpleNamespace(send_message=AsyncMock(), copy_message=AsyncMock())
+    asyncio.run(bot.notify_store_admins(mock_bot, approved))
+    initial_notice = mock_bot.send_message.await_args.kwargs
+    assert "Comprobante: pendiente" in initial_notice["text"]
+    assert "400 CUP" in initial_notice["text"]
+    assert [button.callback_data for button in _buttons(initial_notice["reply_markup"])] == [
+        f"admin:premium:open:{approved['id']}"
+    ]
+
+    approved = bot.store_update_order(
+        approved["id"], status="receipt_received", receipt_verified_by=77,
+    )
+    asyncio.run(bot.notify_store_admins(mock_bot, approved))
+    approval_callbacks = [button.callback_data for button in
+                          _buttons(mock_bot.send_message.await_args.kwargs["reply_markup"])]
+    assert approval_callbacks == [
+        f"admin:premium:approve:{approved['id']}", f"admin:premium:reject:{approved['id']}",
+    ]
+    assert bot.store_reseller_public_status(reseller_id)["reseller"]["balance_cup"] == 0
+    bot.store_update_order(approved["id"], status="delivered")
+    bot.store_update_order(approved["id"], status="delivered")
+    profile = bot.store_reseller_public_status(reseller_id)["reseller"]
+    ledger = bot._load_json(bot.STORE_DATA_FILE)["reseller_commission_ledger"]
+    assert profile["balance_cup"] == 100
+    assert profile["total_earned_cup"] == 100
+    assert len(ledger) == 1
+    assert bot.store_order(approved["id"])["reseller_commission_credited"] is True
+    assert bot._load_json(bot.USERS_DATA_FILE)["users"][str(buyer_id)]["referred_by"] == 9003
+
+
+def test_reseller_applications_are_idempotent_and_commission_is_configurable(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    request_id = "a" * 32
+    first, status = bot.store_reseller_submit_application(1234, "María", "@maria", "Venderé a mis clientes", request_id)
+    retry, retry_status = bot.store_reseller_submit_application(1234, "María", "@maria", "Venderé a mis clientes", request_id)
+    assert status == "created"
+    assert retry_status == "replay"
+    assert first["id"] == retry["id"]
+    assert bot.store_reseller_review(first["id"], "approve", 77)["status"] == "approved"
+    assert bot.store_reseller_public_status(1234)["reseller"]["commission_percent"] == 20
+    assert bot.store_reseller_set_default_commission_percent(12) == 12
+    assert bot.store_reseller_public_status(1234)["reseller"]["commission_percent"] == 12
+    duplicate, duplicate_status = bot.store_reseller_submit_application(1234, "María", "", "Otra propuesta válida", "b" * 32)
+    assert duplicate is None and duplicate_status == "already_reseller"

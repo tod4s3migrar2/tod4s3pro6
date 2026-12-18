@@ -893,6 +893,7 @@ STORE_OPEN_STATUSES = {
     "delivery_in_progress", "delivery_failed",
 }
 STORE_PREMIUM_REFERRAL_DEFAULTS = {5: 100}
+STORE_RESELLER_DEFAULT_COMMISSION_PERCENT = 20
 
 
 def _store_read() -> dict:
@@ -903,12 +904,287 @@ def _store_read() -> dict:
     data.setdefault("orders", [])
     data.setdefault("premium_referral_prices", {})
     data.setdefault("admin_archived_order_ids", [])
+    data.setdefault("reseller_applications", {})
+    data.setdefault("reseller_profiles", {})
+    data.setdefault("reseller_commission_ledger", {})
+    data.setdefault("reseller_settlements", {})
+    data.setdefault("reseller_default_commission_percent", STORE_RESELLER_DEFAULT_COMMISSION_PERCENT)
     return data
 
 
 def _store_write(data: dict) -> None:
     if not _save_json_checked(STORE_DATA_FILE, data):
         raise OSError("store_write_failed")
+
+
+def store_reseller_default_commission_percent() -> int:
+    with _STORE_LOCK:
+        data = _store_read()
+        try:
+            rate = int(data.get("reseller_default_commission_percent", STORE_RESELLER_DEFAULT_COMMISSION_PERCENT))
+        except (TypeError, ValueError):
+            rate = STORE_RESELLER_DEFAULT_COMMISSION_PERCENT
+        return max(1, min(50, rate))
+
+
+def store_reseller_set_default_commission_percent(rate: int) -> int:
+    rate = int(rate)
+    if not 1 <= rate <= 50:
+        raise ValueError("invalid_reseller_commission")
+    with _STORE_LOCK:
+        data = _store_read()
+        data["reseller_default_commission_percent"] = rate
+        profiles = data.get("reseller_profiles", {})
+        if isinstance(profiles, dict):
+            for profile in profiles.values():
+                if isinstance(profile, dict) and profile.get("status") in {"approved", "suspended"}:
+                    profile["commission_percent"] = rate
+                    profile["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _store_write(data)
+    return rate
+
+
+def store_reseller_submit_application(user_id: int, name: str, contact: str,
+                                      proposal: str, request_id: str) -> tuple[dict | None, str]:
+    """Create one pending reseller application per user; request IDs make retries safe."""
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        return None, "invalid_user"
+    name = str(name or "").strip()
+    contact = str(contact or "").strip()
+    proposal = str(proposal or "").strip()
+    request_id = str(request_id or "").strip().lower()
+    if (user_id <= 0 or not 2 <= len(name) <= 80 or len(contact) > 80
+            or not 10 <= len(proposal) <= 500
+            or any(ord(char) < 32 and char not in "\n\t" for char in name + contact + proposal)
+            or not re.fullmatch(r"[a-f0-9]{32}", request_id)):
+        return None, "invalid_application"
+    now = datetime.now(timezone.utc).isoformat()
+    with _STORE_LOCK:
+        data = _store_read()
+        applications = data.get("reseller_applications")
+        if not isinstance(applications, dict):
+            applications = {}
+            data["reseller_applications"] = applications
+        previous = next((row for row in applications.values()
+                         if isinstance(row, dict) and int(row.get("user_id", 0) or 0) == user_id
+                         and row.get("request_id") == request_id), None)
+        if previous:
+            return dict(previous), "replay"
+        active = next((row for row in applications.values()
+                       if isinstance(row, dict) and int(row.get("user_id", 0) or 0) == user_id
+                       and row.get("status") == "pending"), None)
+        if active:
+            return dict(active), "already_pending"
+        profile = data.get("reseller_profiles", {}).get(str(user_id), {})
+        if isinstance(profile, dict) and profile.get("status") in {"approved", "suspended"}:
+            return None, "already_reseller"
+        application_id = uuid.uuid4().hex[:16]
+        application = {
+            "id": application_id, "user_id": user_id, "name": name,
+            "contact": contact, "proposal": proposal, "status": "pending",
+            "request_id": request_id, "created_at": now, "updated_at": now,
+        }
+        applications[application_id] = application
+        data["reseller_applications"] = dict(list(applications.items())[-1000:])
+        try:
+            _store_write(data)
+        except OSError:
+            return None, "storage_error"
+        return dict(application), "created"
+
+
+def store_reseller_application(application_id: str) -> dict | None:
+    with _STORE_LOCK:
+        row = _store_read().get("reseller_applications", {}).get(str(application_id))
+        return dict(row) if isinstance(row, dict) else None
+
+
+def store_reseller_admin_list(limit: int = 30) -> tuple[list[dict], list[dict]]:
+    with _STORE_LOCK:
+        data = _store_read()
+        applications = data.get("reseller_applications", {})
+        profiles = data.get("reseller_profiles", {})
+        requests = [dict(row) for row in applications.values() if isinstance(row, dict)] if isinstance(applications, dict) else []
+        accounts = [dict(row) for row in profiles.values() if isinstance(row, dict)] if isinstance(profiles, dict) else []
+        requests.sort(key=lambda row: str(row.get("created_at", "")), reverse=True)
+        accounts.sort(key=lambda row: str(row.get("approved_at", "")), reverse=True)
+        return requests[:max(0, int(limit))], accounts[:max(0, int(limit))]
+
+
+def store_reseller_review(application_id: str, action: str, admin_id: int) -> dict | None:
+    if action not in {"approve", "reject"}:
+        return None
+    now = datetime.now(timezone.utc).isoformat()
+    with _STORE_LOCK:
+        data = _store_read()
+        applications = data.get("reseller_applications", {})
+        row = applications.get(str(application_id)) if isinstance(applications, dict) else None
+        if not isinstance(row, dict) or row.get("status") != "pending":
+            return None
+        user_id = int(row.get("user_id", 0) or 0)
+        row.update({"status": "approved" if action == "approve" else "rejected",
+                    "reviewed_by": int(admin_id), "updated_at": now})
+        if action == "approve":
+            profiles = data.setdefault("reseller_profiles", {})
+            if not isinstance(profiles, dict):
+                profiles = {}
+                data["reseller_profiles"] = profiles
+            previous = profiles.get(str(user_id), {})
+            try:
+                rate = int(previous.get("commission_percent", data.get("reseller_default_commission_percent", STORE_RESELLER_DEFAULT_COMMISSION_PERCENT)))
+            except (TypeError, ValueError):
+                rate = STORE_RESELLER_DEFAULT_COMMISSION_PERCENT
+            profiles[str(user_id)] = {
+                "user_id": user_id, "application_id": str(application_id),
+                "status": "approved", "commission_percent": max(1, min(50, rate)),
+                "balance_cup": max(0, int(previous.get("balance_cup", 0) or 0)),
+                "total_earned_cup": max(0, int(previous.get("total_earned_cup", 0) or 0)),
+                "total_paid_cup": max(0, int(previous.get("total_paid_cup", 0) or 0)),
+                "approved_at": now, "approved_by": int(admin_id),
+            }
+        try:
+            _store_write(data)
+        except OSError:
+            return None
+        return dict(row)
+
+
+def store_reseller_set_status(user_id: int, status: str, admin_id: int) -> dict | None:
+    if status not in {"approved", "suspended"}:
+        return None
+    with _STORE_LOCK:
+        data = _store_read()
+        profiles = data.get("reseller_profiles", {})
+        profile = profiles.get(str(int(user_id))) if isinstance(profiles, dict) else None
+        if not isinstance(profile, dict):
+            return None
+        profile.update({"status": status, "updated_at": datetime.now(timezone.utc).isoformat(),
+                        "updated_by": int(admin_id)})
+        try:
+            _store_write(data)
+        except OSError:
+            return None
+        return dict(profile)
+
+
+def store_reseller_mark_paid(user_id: int, admin_id: int) -> dict | None:
+    user_id = int(user_id)
+    with _STORE_LOCK:
+        data = _store_read()
+        profiles = data.get("reseller_profiles", {})
+        profile = profiles.get(str(user_id)) if isinstance(profiles, dict) else None
+        if not isinstance(profile, dict) or int(profile.get("balance_cup", 0) or 0) <= 0:
+            return None
+        amount = int(profile.get("balance_cup", 0) or 0)
+        settlement_id = uuid.uuid4().hex[:16]
+        profile["balance_cup"] = 0
+        profile["total_paid_cup"] = int(profile.get("total_paid_cup", 0) or 0) + amount
+        profile["last_paid_at"] = datetime.now(timezone.utc).isoformat()
+        ledger = data.setdefault("reseller_settlements", {})
+        if not isinstance(ledger, dict):
+            ledger = {}
+            data["reseller_settlements"] = ledger
+        ledger[settlement_id] = {"id": settlement_id, "user_id": user_id, "amount_cup": amount,
+                                 "paid_by": int(admin_id), "created_at": profile["last_paid_at"]}
+        try:
+            _store_write(data)
+        except OSError:
+            return None
+        return {"user_id": user_id, "amount_cup": amount, "id": settlement_id}
+
+
+def store_reseller_public_status(user_id: int) -> dict:
+    user_id = int(user_id)
+    with _STORE_LOCK:
+        data = _store_read()
+        profile = data.get("reseller_profiles", {}).get(str(user_id), {})
+        applications = data.get("reseller_applications", {})
+        latest = [row for row in applications.values() if isinstance(row, dict)
+                  and int(row.get("user_id", 0) or 0) == user_id] if isinstance(applications, dict) else []
+        latest.sort(key=lambda row: str(row.get("created_at", "")), reverse=True)
+        application = latest[0] if latest else None
+        safe_app = {key: application.get(key) for key in ("id", "name", "status", "created_at", "updated_at") if key in application} if application else None
+        safe_profile = None
+        if isinstance(profile, dict) and profile.get("status") in {"approved", "suspended"}:
+            safe_profile = {key: profile.get(key) for key in (
+                "status", "commission_percent", "balance_cup", "total_earned_cup", "total_paid_cup", "approved_at"
+            )}
+        return {"application": safe_app, "reseller": safe_profile,
+                "default_commission_percent": store_reseller_default_commission_percent()}
+
+
+def store_reseller_customer_attribution(user_id: int, reseller_id: int) -> bool:
+    user_id, reseller_id = int(user_id), int(reseller_id)
+    if user_id <= 0 or reseller_id <= 0 or user_id == reseller_id:
+        return False
+    with _STORE_LOCK:
+        profile = _store_read().get("reseller_profiles", {}).get(str(reseller_id), {})
+        if not isinstance(profile, dict) or profile.get("status") != "approved":
+            return False
+    with _USERS_DATA_LOCK:
+        data = _load_json(USERS_DATA_FILE)
+        users = data.get("users", {})
+        customer = users.get(str(user_id)) if isinstance(users, dict) else None
+        if not isinstance(customer, dict) or customer.get("reseller_referred_by"):
+            return False
+        customer["reseller_referred_by"] = reseller_id
+        customer["reseller_attributed_at"] = datetime.now(timezone.utc).isoformat()
+        return _save_json_checked(USERS_DATA_FILE, data)
+
+
+def store_reseller_admin_text() -> tuple[str, InlineKeyboardMarkup]:
+    applications, profiles = store_reseller_admin_list(30)
+    pending = [row for row in applications if row.get("status") == "pending"]
+    lines = [f"Comisión global: {store_reseller_default_commission_percent()}%.",
+             f"Solicitudes pendientes: {len(pending)}.",
+             f"Cuentas de revendedor: {len(profiles)}.",
+             "La comisión se registra cuando el pedido queda entregado; los pagos se anotan manualmente."]
+    buttons = [[btn(f"📨 {str(row.get('name') or 'Solicitud')[:24]} · {row.get('user_id')}",
+                    callback_data=f"admin:store:reseller:application:{row.get('id')}")]
+               for row in pending[:20]]
+    active_profiles = [row for row in profiles if row.get("status") in {"approved", "suspended"}]
+    buttons += [[btn(f"{'✅' if row.get('status') == 'approved' else '⏸'} Revendedor {row.get('user_id')} · "
+                     f"{int(row.get('balance_cup', 0) or 0)} CUP",
+                     callback_data=f"admin:store:reseller:profile:{row.get('user_id')}")]
+                for row in active_profiles[:20]]
+    buttons += [[btn("⚙️ cambiar comisión global", callback_data="admin:store:reseller:rate")],
+                [btn("⬅️ gestión de la Tienda", callback_data="admin:store")]]
+    return card("🤝 programa de revendedores", lines), InlineKeyboardMarkup(buttons)
+
+
+def store_reseller_application_text(application: dict) -> tuple[str, InlineKeyboardMarkup]:
+    lines = [f"Solicitud: {{mono:{application.get('id', '')}}}",
+             f"Usuario Telegram: {{mono:{application.get('user_id', '?')}}}",
+             f"Nombre: {html.escape(str(application.get('name') or '')[:80], quote=False)}",
+             f"Contacto: {html.escape(str(application.get('contact') or 'No indicado')[:80], quote=False)}",
+             f"Propuesta: {html.escape(str(application.get('proposal') or '')[:500], quote=False)}",
+             f"Estado: {application.get('status', 'desconocido')}"]
+    key = str(application.get("id", ""))
+    markup = InlineKeyboardMarkup([
+        [btn("✅ aceptar", callback_data=f"admin:store:reseller:review:{key}:approve"),
+         btn("❌ rechazar", callback_data=f"admin:store:reseller:review:{key}:reject")],
+        [btn("⬅️ solicitudes y revendedores", callback_data="admin:store:resellers")],
+    ])
+    return card("📨 solicitud de revendedor", lines), markup
+
+
+def store_reseller_profile_text(profile: dict) -> tuple[str, InlineKeyboardMarkup]:
+    user_id = int(profile.get("user_id", 0) or 0)
+    status = str(profile.get("status", ""))
+    lines = [f"ID Telegram: {{mono:{user_id}}}", f"Estado: {status}",
+             f"Comisión: {int(profile.get('commission_percent', 0) or 0)}%",
+             f"Saldo pendiente: {int(profile.get('balance_cup', 0) or 0)} CUP",
+             f"Total generado: {int(profile.get('total_earned_cup', 0) or 0)} CUP",
+             f"Total liquidado: {int(profile.get('total_paid_cup', 0) or 0)} CUP"]
+    toggle = "suspend" if status == "approved" else "activate"
+    label = "⏸ suspender" if status == "approved" else "▶️ reactivar"
+    return card("👤 cuenta de revendedor", lines), InlineKeyboardMarkup([
+        [btn(label, callback_data=f"admin:store:reseller:{toggle}:{user_id}"),
+         btn("💸 registrar liquidación", callback_data=f"admin:store:reseller:paid:{user_id}")],
+        [btn("⬅️ volver", callback_data="admin:store:resellers")],
+    ])
 
 
 def store_admin_recent_orders(limit: int = 18) -> list[dict]:
@@ -1333,6 +1609,16 @@ def store_create_cash_order(user_id: int, item_id: str, name: str, username: str
                             use_purchase_points: bool = False) -> dict | None:
     if user_id <= 0 or (request_id and not re.fullmatch(r"[a-f0-9]{32}", request_id)):
         return None
+    reseller_id = 0
+    with _USERS_DATA_LOCK:
+        users_data = _load_json(USERS_DATA_FILE)
+        users = users_data.get("users", {})
+        customer = users.get(str(int(user_id)), {}) if isinstance(users, dict) else {}
+        if isinstance(customer, dict):
+            try:
+                reseller_id = max(0, int(customer.get("reseller_referred_by", 0) or 0))
+            except (TypeError, ValueError):
+                reseller_id = 0
     with _STORE_LOCK:
         data = _store_read()
         orders = data.get("orders", [])
@@ -1366,6 +1652,18 @@ def store_create_cash_order(user_id: int, item_id: str, name: str, username: str
                 return None
         amount_cup = max(0, gross - discount_cup)
         commission = max(0, round(amount_cup * 0.05)) if item.get("kind") == "file" else 0
+        reseller_profile = data.get("reseller_profiles", {}).get(str(reseller_id), {}) if reseller_id else {}
+        if not isinstance(reseller_profile, dict) or reseller_profile.get("status") != "approved":
+            reseller_id = 0
+            reseller_rate = 0
+        else:
+            try:
+                reseller_rate = max(1, min(50, int(reseller_profile.get("commission_percent", 0) or 0)))
+            except (TypeError, ValueError):
+                reseller_rate = 0
+            if reseller_rate <= 0:
+                reseller_id = 0
+        reseller_commission = ((amount_cup * reseller_rate + 50) // 100) if reseller_id else 0
         order = {
             "id": order_id, "user_id": int(user_id),
             "buyer_name": str(name or "Usuario")[:80],
@@ -1377,6 +1675,10 @@ def store_create_cash_order(user_id: int, item_id: str, name: str, username: str
             "amount_referral": 0,
             "commission_rate": 0.05 if item.get("kind") == "file" else 0,
             "commission_cup": commission, "net_cup": amount_cup - commission,
+            "reseller_user_id": reseller_id,
+            "reseller_commission_percent": reseller_rate,
+            "reseller_commission_cup": reseller_commission,
+            "reseller_commission_credited": False,
             "method": "puntos de compra" if amount_cup == 0 else "",
             "status": "processing" if amount_cup == 0 else "awaiting_method",
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -1406,6 +1708,26 @@ def store_create_catalog_cash_order(user_id: int, item_id: str, name: str,
     if order is None and store_open_order_for_user(user_id):
         return {"_pending": True}
     return order
+
+
+def store_create_app_premium_cash_order(user_id: int, plan_id: str, name: str,
+                                        username: str | None, method: str,
+                                        request_id: str) -> dict | None:
+    """Create an APK Premium sale using the server price and admin-approved delivery flow."""
+    allowed = {str(item.get("id")) for item in store_premium_catalog()}
+    if str(plan_id) not in allowed or method not in {"Transfermóvil", "Saldo móvil"}:
+        return None
+    name, username = store_registered_buyer_identity(user_id, name, username)
+    order = store_create_cash_order(int(user_id), str(plan_id), name, username,
+                                    request_id=request_id)
+    if not order:
+        return None
+    if order.get("_idempotent_replay"):
+        return order
+    return store_update_order(
+        str(order["id"]), status="awaiting_receipt", method=method,
+        payment_source="apk", receipt_verification="manual_admin_required",
+    )
 
 
 def store_orders_for_user(user_id: int) -> list[dict]:
@@ -1446,6 +1768,23 @@ def store_update_order(order_id: str, **fields) -> dict | None:
                     if _record_purchase_point_movement(
                             data, user_id, 1, "earned", f"order:{order_id}:point-earned"):
                         order["purchase_point_awarded"] = True
+                if (fields.get("status") == "delivered" and not order.get("reseller_commission_credited")
+                        and int(order.get("reseller_user_id", 0) or 0) > 0):
+                    reseller_id = int(order.get("reseller_user_id", 0) or 0)
+                    amount = max(0, int(order.get("reseller_commission_cup", 0) or 0))
+                    ledger = data.setdefault("reseller_commission_ledger", {})
+                    profiles = data.setdefault("reseller_profiles", {})
+                    profile = profiles.get(str(reseller_id)) if isinstance(profiles, dict) else None
+                    if (amount > 0 and isinstance(ledger, dict) and str(order_id) not in ledger
+                            and isinstance(profile, dict)):
+                        profile["balance_cup"] = max(0, int(profile.get("balance_cup", 0) or 0)) + amount
+                        profile["total_earned_cup"] = max(0, int(profile.get("total_earned_cup", 0) or 0)) + amount
+                        ledger[str(order_id)] = {
+                            "order_id": str(order_id), "reseller_user_id": reseller_id,
+                            "buyer_user_id": user_id, "amount_cup": amount,
+                            "created_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                        order["reseller_commission_credited"] = True
                 order["updated_at"] = datetime.now(timezone.utc).isoformat()
                 try:
                     _store_write(data)
@@ -1578,6 +1917,11 @@ def referral_link(user_id: int, bot_username: str | None = None) -> str:
     if not username:
         username = "jk_down_bot"
     return f"https://t.me/{username}?start=ref_{int(user_id)}"
+
+
+def reseller_link(user_id: int, bot_username: str | None = None) -> str:
+    username = (bot_username or os.getenv("BOT_USERNAME", "")).strip().lstrip("@") or "jk_down_bot"
+    return f"https://t.me/{username}?start=rv_{int(user_id)}"
 
 
 async def promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4127,6 +4471,7 @@ def store_admin_keyboard() -> InlineKeyboardMarkup:
         [btn("👑 añadir plan manual", callback_data="admin:store:plan_add")],
         [btn("🗂️ administrar planes manuales", callback_data="admin:store:plans")],
         [btn("🗃️ administrar publicaciones", callback_data="admin:store:products")],
+        [btn("🤝 programa de revendedores", callback_data="admin:store:resellers")],
         [btn("🧾 pedidos recientes de la Tienda", callback_data="admin:store:orders")],
         [btn("⬅️ panel admin", callback_data="admin:back")],
     ])
@@ -4305,6 +4650,10 @@ def store_order_notice_text(order: dict, title: str | None = None) -> str:
         f"{'Plan' if is_premium else 'Artículo'}: {html.escape(str(item.get('title', 'Producto'))[:80], quote=False)}",
         f"Método: {html.escape(str(order.get('method') or 'pendiente'), quote=False)}",
     ]
+    if order.get("payment_source") == "apk":
+        lines.append("Origen: solicitud enviada desde la APK")
+        if order.get("status") == "awaiting_receipt":
+            lines.append("Comprobante: pendiente de recibir y verificar manualmente")
     if ("original_price_cup" in order
             or ("amount_cup" in order and order.get("amount_cup") not in (None, 0))):
         original = max(0, int(order.get("original_price_cup", order["amount_cup"]) or 0))
@@ -4314,6 +4663,13 @@ def store_order_notice_text(order: dict, title: str | None = None) -> str:
             lines.append(f"Precio original: {original} CUP")
             lines.append(f"Puntos usados: {points} · descuento: {discount} CUP")
         lines.append(f"Importe final: {int(order['amount_cup'])} CUP")
+        reseller_id = int(order.get("reseller_user_id", 0) or 0)
+        reseller_fee = max(0, int(order.get("reseller_commission_cup", 0) or 0))
+        reseller_rate = max(0, int(order.get("reseller_commission_percent", 0) or 0))
+        if is_premium and reseller_id and reseller_fee:
+            lines.append(f"Revendedor: ID Telegram {reseller_id}")
+            lines.append(f"Comisión reseller: {reseller_fee} CUP ({reseller_rate}%)")
+            lines.append(f"Restante para el propietario: {max(0, int(order['amount_cup']) - reseller_fee)} CUP")
     if order.get("amount_referral"):
         lines.append(f"Canje con referidos: {int(order['amount_referral'])}$")
     lines += [f"Estado: {html.escape(str(order.get('status', '')), quote=False)}",
@@ -6762,11 +7118,18 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     log.info("Received /start from user=%s", user.id)
     args = getattr(context, "args", []) or []
+    reseller_referrer_id = 0
     if args:
-        match = re.fullmatch(r"ref_(\d{1,20})", str(args[0]).strip(), re.IGNORECASE)
+        start_payload = str(args[0]).strip()
+        match = re.fullmatch(r"ref_(\d{1,20})", start_payload, re.IGNORECASE)
+        reseller_match = re.fullmatch(r"rv_(\d{1,20})", start_payload, re.IGNORECASE)
         if match:
             remember_pending_referral(user.id, int(match.group(1)))
+        elif reseller_match:
+            reseller_referrer_id = int(reseller_match.group(1))
     is_new_user = register_user(user)
+    if reseller_referrer_id:
+        store_reseller_customer_attribution(user.id, reseller_referrer_id)
     if is_new_user:
         schedule_data_backup(context.application, "registro de usuario nuevo")
     if channel_prompt_completed(user.id):
@@ -8165,6 +8528,90 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer(sc("Sin acceso"), show_alert=True)
             return
 
+        if query.data == "admin:store:resellers":
+            context.user_data.pop("admin_state", None)
+            text, markup = store_reseller_admin_text()
+            await query.answer()
+            await edit_query_message_text(query.message, text, reply_markup=markup)
+            return
+
+        if query.data == "admin:store:reseller:rate":
+            context.user_data["admin_state"] = {"step": "reseller_default_rate"}
+            await query.answer()
+            await edit_query_message_text(query.message, card("⚙️ comisión global", [
+                f"Tasa actual: {store_reseller_default_commission_percent()}%.",
+                "Escribe un porcentaje entero de 1 a 50. Se aplicará a los revendedores activos y a los nuevos pedidos.",
+            ]), reply_markup=InlineKeyboardMarkup([[btn("Cancelar", callback_data="admin:store:resellers")]]))
+            return
+
+        application_match = re.fullmatch(r"admin:store:reseller:application:([a-f0-9]{16})", query.data)
+        if application_match:
+            application = store_reseller_application(application_match.group(1))
+            if not application:
+                await query.answer(sc("La solicitud ya no está disponible"), show_alert=True)
+                return
+            text, markup = store_reseller_application_text(application)
+            await query.answer()
+            await edit_query_message_text(query.message, text, reply_markup=markup)
+            return
+
+        review_match = re.fullmatch(r"admin:store:reseller:review:([a-f0-9]{16}):(approve|reject)", query.data)
+        if review_match:
+            application_id, action = review_match.groups()
+            reviewed = store_reseller_review(application_id, action, user.id)
+            await query.answer(sc("Solicitud actualizada") if reviewed else sc("La solicitud ya fue revisada"),
+                               show_alert=not reviewed)
+            if reviewed and action == "approve":
+                target_id = int(reviewed.get("user_id", 0) or 0)
+                link = reseller_link(target_id, context.application.bot_data.get("bot_username"))
+                try:
+                    await context.bot.send_message(chat_id=target_id, text=card("✅ solicitud aceptada", [
+                        "Tu cuenta de revendedor está activa.",
+                        f"Comisión: {store_reseller_public_status(target_id).get('reseller', {}).get('commission_percent', 0)}%",
+                        f"Enlace personal: {link}",
+                        "Las ventas se contabilizan al entregarse el pedido. Las liquidaciones las registra el administrador.",
+                    ]))
+                except Exception:
+                    log.info("No se pudo notificar aprobación reseller al usuario %s", target_id)
+            text, markup = store_reseller_admin_text()
+            await edit_query_message_text(query.message, text, reply_markup=markup)
+            return
+
+        profile_match = re.fullmatch(r"admin:store:reseller:profile:(\d{1,20})", query.data)
+        if profile_match:
+            target_id = int(profile_match.group(1))
+            profile = next((row for row in store_reseller_admin_list(100)[1]
+                            if int(row.get("user_id", 0) or 0) == target_id), None)
+            if not profile:
+                await query.answer(sc("Cuenta no disponible"), show_alert=True)
+                return
+            text, markup = store_reseller_profile_text(profile)
+            await query.answer()
+            await edit_query_message_text(query.message, text, reply_markup=markup)
+            return
+
+        reseller_action_match = re.fullmatch(r"admin:store:reseller:(suspend|activate|paid):(\d{1,20})", query.data)
+        if reseller_action_match:
+            action, target_text = reseller_action_match.groups()
+            target_id = int(target_text)
+            if action == "paid":
+                result = store_reseller_mark_paid(target_id, user.id)
+                message = (f"Liquidación registrada: {result['amount_cup']} CUP."
+                           if result else "No hay saldo pendiente para liquidar.")
+                ok = bool(result)
+            else:
+                status = "suspended" if action == "suspend" else "approved"
+                result = store_reseller_set_status(target_id, status, user.id)
+                message = "Estado actualizado." if result else "No se pudo actualizar el estado."
+                ok = bool(result)
+            await query.answer(sc(message), show_alert=not ok)
+            profile = next((row for row in store_reseller_admin_list(100)[1]
+                            if int(row.get("user_id", 0) or 0) == target_id), None)
+            if profile:
+                text, markup = store_reseller_profile_text(profile)
+                await edit_query_message_text(query.message, text, reply_markup=markup)
+            return
+
         if query.data == "admin:store:skip_description":
             state = context.user_data.get("admin_state")
             if not isinstance(state, dict) or state.get("step") != "store_description":
@@ -8573,6 +9020,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if order.get("status") == "receipt_received":
                 rows.append([btn("❌ rechazar pedido", callback_data=f"{action_prefix}:reject:{order_id}")])
             if order.get("status") in STORE_OPEN_STATUSES:
+                if (order.get("payment_source") == "apk"
+                        and order.get("status") == "awaiting_receipt"):
+                    rows.append([btn("✅ Comprobante revisado; confirmar pago",
+                                     callback_data=f"admin:premium:receipt:{order_id}")])
                 rows.append([btn("🔄 actualizar estado", callback_data=f"{action_prefix}:open:{order_id}")])
             rows.append([btn("⬅️ gestión de la Tienda", callback_data="admin:store")])
             await query.answer()
@@ -8580,6 +9031,33 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 query.message,
                 store_order_notice_text(order),
                 reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return
+
+        if query.data.startswith("admin:premium:receipt:"):
+            order_id = query.data.rsplit(":", 1)[-1]
+            order = store_order(order_id)
+            if (not order or order.get("payment_source") != "apk"
+                    or order.get("status") != "awaiting_receipt"
+                    or order.get("item", {}).get("kind") != "premium"):
+                await query.answer(sc("El pedido ya no espera comprobante."), show_alert=True)
+                return
+            verified = store_update_order(
+                order_id, status="receipt_received", receipt_verified_by=int(user.id),
+                receipt_verified_at=datetime.now(timezone.utc).isoformat(),
+            )
+            if not verified:
+                await query.answer(sc("No se pudo actualizar el pedido."), show_alert=True)
+                return
+            await query.answer(sc("Pago confirmado; ahora puedes aprobar la activación."))
+            await notify_store_admins(context.bot, verified)
+            await edit_query_message_text(
+                query.message,
+                store_order_notice_text(verified, "✅ comprobante verificado por el administrador"),
+                reply_markup=InlineKeyboardMarkup([
+                    [btn("📦 aprobar y activar Premium", callback_data=f"admin:premium:approve:{order_id}")],
+                    [btn("❌ rechazar solicitud", callback_data=f"admin:premium:reject:{order_id}")],
+                ]),
             )
             return
 
@@ -10180,6 +10658,20 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if admin_state and is_admin(user.id):
         step = admin_state.get("step")
 
+        if step == "reseller_default_rate":
+            try:
+                rate = int(text.strip())
+                store_reseller_set_default_commission_percent(rate)
+            except (ValueError, TypeError):
+                await message.reply_text("Envía un porcentaje entero entre 1 y 50.")
+                return
+            context.user_data.pop("admin_state", None)
+            await message.reply_text(card("✅ comisión actualizada", [
+                f"La comisión global quedó en {rate}%.",
+                "Se usa para las nuevas atribuciones y pedidos de los revendedores activos.",
+            ]), reply_markup=InlineKeyboardMarkup([[btn("🤝 administrar revendedores", callback_data="admin:store:resellers")]]))
+            return
+
         if step == "store_plan_title":
             title = text.strip()
             if not title or len(title) > 80 or any(ord(char) < 32 for char in title):
@@ -11560,12 +12052,52 @@ async def post_init(application: Application) -> None:
     def notify_app_cash_order(order: dict) -> bool:
         return bridge_store_coroutine(send_app_cash_order(order), "pedido CUP")
 
+    async def notify_app_premium_order_async(order: dict) -> bool:
+        if not isinstance(order, dict) or not order.get("id"):
+            return False
+        await notify_store_admins(application.bot, order)
+        return True
+
+    def notify_app_premium_order(order: dict) -> bool:
+        return bridge_store_coroutine(notify_app_premium_order_async(order), "pedido Premium APK")
+
+    async def notify_reseller_application_async(application_row: dict) -> bool:
+        text, markup = store_reseller_application_text(application_row)
+        delivered = False
+        for admin_id in store_admin_ids():
+            try:
+                await application.bot.send_message(chat_id=admin_id, text=text, reply_markup=markup)
+                delivered = True
+            except Exception as exc:
+                log.warning("No se pudo enviar una solicitud reseller al admin %s (%s)",
+                            admin_id, type(exc).__name__)
+        return delivered
+
+    def notify_reseller_application(application_row: dict) -> bool:
+        return bridge_store_coroutine(
+            notify_reseller_application_async(application_row), "solicitud reseller",
+        )
+
+    def app_reseller_status(user_id: int) -> dict:
+        result = store_reseller_public_status(user_id)
+        reseller = result.get("reseller") if isinstance(result, dict) else None
+        if isinstance(reseller, dict) and reseller.get("status") == "approved":
+            result["reseller_link"] = reseller_link(
+                user_id, application.bot_data.get("bot_username"),
+            )
+        return result
+
     configure_store_runtime(
         deliver_order=deliver_app_order,
         cash_order_notifier=notify_app_cash_order,
         referral_link_checker=lambda user_id: referral_link(
             user_id, application.bot_data.get("bot_username")
         ),
+        reseller_status_checker=app_reseller_status,
+        reseller_application_submitter=store_reseller_submit_application,
+        reseller_application_notifier=notify_reseller_application,
+        app_premium_order_creator=store_create_app_premium_cash_order,
+        app_premium_order_notifier=notify_app_premium_order,
     )
     await asyncio.to_thread(expire_cloud_files)
     application.bot_data["cloud_expiration_task"] = asyncio.create_task(cloud_expiration_monitor(application))
