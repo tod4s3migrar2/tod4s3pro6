@@ -2623,6 +2623,42 @@ def set_user_plan(user_id: int, plan_key: str, days: int | None = None, custom_n
     return entry
 
 
+def remove_user_premium(user_id: int, actor_id: int) -> bool:
+    """Remove a user's Premium plan and revoke its APK activation token."""
+    try:
+        user_id, actor_id = int(user_id), int(actor_id)
+    except (TypeError, ValueError):
+        return False
+    if user_id <= 0 or not is_owner(actor_id) or is_owner(user_id):
+        return False
+    data = _load_json(PLAN_DATA_FILE)
+    current = data.get(str(user_id)) if isinstance(data, dict) else None
+    if not isinstance(current, dict) or current.get("plan") != "premium":
+        return False
+    old_entry = copy.deepcopy(current)
+    data[str(user_id)] = {
+        "plan": "free",
+        "assigned_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if not _save_json_checked(PLAN_DATA_FILE, data):
+        return False
+    try:
+        sync_api.revoke_premium_activation(user_id)
+    except Exception:
+        log.exception("No se pudo revocar el token Premium del usuario %s", user_id)
+        rollback = _load_json(PLAN_DATA_FILE)
+        if isinstance(rollback, dict):
+            rollback[str(user_id)] = old_entry
+            _save_json_checked(PLAN_DATA_FILE, rollback)
+        return False
+    record_admin_audit(
+        actor_id, user_id, "free", None,
+        payment_method="Premium retirado por el propietario",
+        custom_name=str(old_entry.get("custom_name") or "")[:80] or None,
+    )
+    return True
+
+
 def record_admin_audit(
     actor_id: int,
     target_id: int,
@@ -5655,8 +5691,8 @@ def admin_section_keyboard(section: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def admin_premium_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+def admin_premium_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
+    rows = [
         [btn("📦 pedidos/entregas Premium", callback_data="admin:premium:orders")],
         [btn("👑 5 días · 100 cup", callback_data="admin:premium_offer:5")],
         [btn("👑 15 días · 250 cup", callback_data="admin:premium_offer:15")],
@@ -5664,7 +5700,10 @@ def admin_premium_keyboard() -> InlineKeyboardMarkup:
         [btn("👑 30 días · 500 cup", callback_data="admin:premium_offer:30")],
         [btn("💰 precios Premium en saldo", callback_data="admin:premium:prices")],
         [btn("⬅️ volver al panel", callback_data="admin:back")],
-    ])
+    ]
+    if user_id is not None and is_owner(user_id):
+        rows.insert(-1, [btn("🗑️ quitar Premium a un usuario", callback_data="admin:premium:remove")])
+    return InlineKeyboardMarkup(rows)
 
 
 def admin_payment_method_keyboard() -> InlineKeyboardMarkup:
@@ -9992,8 +10031,82 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     "y escribe el ID del usuario.",
                     "Todas incluyen descargas sin límite.",
                 ]),
-                reply_markup=admin_premium_keyboard(),
+                reply_markup=admin_premium_keyboard(user.id),
             )
+            return
+
+        if query.data == "admin:premium:remove":
+            if not is_owner(user.id):
+                await query.answer("Solo el propietario puede retirar Premium.", show_alert=True)
+                return
+            context.user_data["admin_state"] = {"step": "premium_remove_user"}
+            await query.answer()
+            await edit_query_message_text(query.message, card("🗑️ quitar Premium", [
+                "Envía el ID numérico de Telegram del usuario.",
+                "Te mostraré una confirmación antes de retirar el plan.",
+            ]), reply_markup=InlineKeyboardMarkup([
+                [btn("⬅️ planes Premium", callback_data="admin:premium_menu")],
+            ]))
+            return
+
+        if query.data.startswith("admin:premium:remove_confirm:"):
+            if not is_owner(user.id):
+                await query.answer("Solo el propietario puede retirar Premium.", show_alert=True)
+                return
+            try:
+                target_id = int(query.data.rsplit(":", 1)[-1])
+            except (TypeError, ValueError):
+                await query.answer("ID no válido.", show_alert=True)
+                return
+            if is_owner(target_id) or get_user_plan(target_id) != "premium":
+                await query.answer("El usuario ya no tiene Premium activo.", show_alert=True)
+                return
+            if not remove_user_premium(target_id, user.id):
+                await query.answer("No se pudo retirar Premium ni revocar el código.", show_alert=True)
+                return
+            context.user_data.pop("admin_state", None)
+            schedule_data_backup(context.application, "plan Premium retirado")
+            try:
+                await context.bot.send_message(
+                    chat_id=target_id,
+                    text=card("ℹ️ plan actualizado", [
+                        "Tu plan Premium fue retirado por el propietario.",
+                        "Tu cuenta volvió al plan Gratis.",
+                    ]),
+                )
+            except Exception:
+                log.info("No se pudo notificar al usuario %s de la retirada de Premium", target_id)
+            await query.answer("Premium retirado y código APK revocado.")
+            await edit_query_message_text(query.message, card("✅ Premium retirado", [
+                f"ID: {{mono:{target_id}}}",
+                "Plan cambiado a Gratis.",
+                "Código de activación APK revocado.",
+            ]), reply_markup=InlineKeyboardMarkup([
+                [btn("⬅️ planes Premium", callback_data="admin:premium_menu")],
+            ]))
+            return
+
+        if query.data.startswith("admin:premium:remove:"):
+            if not is_owner(user.id):
+                await query.answer("Solo el propietario puede retirar Premium.", show_alert=True)
+                return
+            try:
+                target_id = int(query.data.rsplit(":", 1)[-1])
+            except (TypeError, ValueError):
+                await query.answer("ID no válido.", show_alert=True)
+                return
+            if is_owner(target_id) or get_user_plan(target_id) != "premium":
+                await query.answer("El usuario ya no tiene Premium activo.", show_alert=True)
+                return
+            await query.answer()
+            await edit_query_message_text(query.message, card("⚠️ confirmar retirada", [
+                f"ID: {{mono:{target_id}}}",
+                "Se cambiará al plan Gratis y se revocará su código de activación APK.",
+                "Esta acción no se puede deshacer automáticamente.",
+            ]), reply_markup=InlineKeyboardMarkup([
+                [btn("🗑️ confirmar quitar Premium", callback_data=f"admin:premium:remove_confirm:{target_id}")],
+                [btn("❌ cancelar", callback_data="admin:premium_menu")],
+            ]))
             return
 
         if query.data == "admin:premium:orders":
@@ -11132,6 +11245,14 @@ async def owner_reply_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 # ═══════════════════════════════════════════════════════════════
 #  MANEJADORES DE TEXTO Y MULTIMEDIA
 # ═══════════════════════════════════════════════════════════════
+def _admin_waiting_for_telegram_id(user_id: int, admin_state: dict | None) -> bool:
+    return bool(
+        is_admin(user_id)
+        and isinstance(admin_state, dict)
+        and admin_state.get("step") in {"premium_status_user", "awaiting_user_id", "premium_remove_user"}
+    )
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_private_update(update):
         return
@@ -11178,13 +11299,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await message.reply_text(sc("✅ Respuesta enviada al usuario."))
         return
 
-    # Aceptar el teléfono aunque el usuario haya respondido directamente al
-    # mensaje de instrucciones sin pulsar el botón inline que activa el estado.
+    admin_state = context.user_data.get("admin_state")
+    admin_id_entry = _admin_waiting_for_telegram_id(user.id, admin_state)
+    # El estado administrativo tiene prioridad: un ID de Telegram de 10
+    # dígitos que empiece por 53 no debe guardarse como teléfono ToDus.
     phone_candidate = re.sub(r"[\s()+.-]", "", text)
     normalized_phone = _normalize_todus_number(text)
     waiting_for_todus = bool(context.user_data.get("awaiting_todus_number"))
     is_todus_phone = bool(re.fullmatch(r"(?:\d{8}|53\d{8})", phone_candidate))
-    if waiting_for_todus or is_todus_phone:
+    if not admin_id_entry and (waiting_for_todus or is_todus_phone):
         if not re.fullmatch(r"53\d{8}", normalized_phone):
             await message.reply_text(card("❌ número inválido", [
                 "Envía un número cubano válido.",
@@ -11215,7 +11338,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         ]), reply_markup=home_keyboard())
         return
 
-    admin_state = context.user_data.get("admin_state")
     pending_order = store_open_order_for_user(user.id)
     if (pending_order and pending_order.get("status") == "awaiting_receipt"
             and not (is_admin(user.id) and str((admin_state or {}).get("step", "")).startswith("store_"))):
@@ -11894,10 +12016,46 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             markup_rows = []
             if plan_key in {"premium", "owner"} and is_owner(message.from_user.id):
                 markup_rows.append([btn("🔐 reemitir código", callback_data=f"admin:premium_reissue:{target_id}")])
+            if plan_key == "premium" and is_owner(message.from_user.id):
+                markup_rows.append([btn("🗑️ quitar Premium", callback_data=f"admin:premium:remove:{target_id}")])
             markup_rows.append([btn("⬅️ panel admin", callback_data="admin:back")])
             await message.reply_text(
                 card("👑 estado premium", lines),
                 reply_markup=InlineKeyboardMarkup(markup_rows),
+            )
+            return
+
+        if step == "premium_remove_user":
+            context.user_data.pop("admin_state", None)
+            if not is_owner(user.id):
+                await message.reply_text(sc("Solo el propietario puede retirar Premium."))
+                return
+            try:
+                target_id = int(text.strip())
+                if target_id <= 0 or is_owner(target_id):
+                    raise ValueError
+            except ValueError:
+                await message.reply_text(
+                    card("❌ ID no válido", ["Envía un ID numérico de usuario que no sea el propietario."]),
+                    reply_markup=InlineKeyboardMarkup([[btn("⬅️ planes Premium", callback_data="admin:premium_menu")]]),
+                )
+                return
+            if get_user_plan(target_id) != "premium":
+                await message.reply_text(
+                    card("ℹ️ sin Premium activo", [f"El ID {target_id} no tiene un plan Premium activo."]),
+                    reply_markup=InlineKeyboardMarkup([[btn("⬅️ planes Premium", callback_data="admin:premium_menu")]]),
+                )
+                return
+            await message.reply_text(
+                card("⚠️ confirmar retirada", [
+                    f"ID: {{mono:{target_id}}}",
+                    "Se cambiará al plan Gratis y se revocará su código de activación APK.",
+                    "Esta acción no se puede deshacer automáticamente.",
+                ]),
+                reply_markup=InlineKeyboardMarkup([
+                    [btn("🗑️ confirmar quitar Premium", callback_data=f"admin:premium:remove_confirm:{target_id}")],
+                    [btn("❌ cancelar", callback_data="admin:premium_menu")],
+                ]),
             )
             return
 
