@@ -3038,7 +3038,7 @@ public final class MainActivity extends ComponentActivity {
         TextView salesTitle = text("Planes Premium para vender", 18, true);
         salesTitle.setTextColor(Color.WHITE);
         salesForm.addView(salesTitle, margin(0, 16, 0, 4));
-        salesForm.addView(bodyText("Indica el ID de Telegram o @usuario del comprador. Debe haber iniciado el bot para que podamos localizar su cuenta."),
+        salesForm.addView(bodyText("El ID numérico se envía directamente al administrador, sin buscar al comprador. También puedes usar @usuario si ya está registrado. Para recibir el código por Telegram, el comprador debe iniciar el bot."),
                 margin(0, 0, 0, 8));
         TextView buyerLabel = text("COMPRADOR", 11, true);
         buyerLabel.setTextColor(Color.rgb(168, 181, 203));

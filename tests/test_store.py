@@ -863,7 +863,7 @@ def test_reseller_created_premium_order_verifies_owner_payment_before_activation
     assert len(bot._store_read()["reseller_commission_ledger"]) == 1
 
 
-def test_reseller_premium_order_rejects_unapproved_seller_unregistered_buyer_and_self_sale(monkeypatch, tmp_path):
+def test_reseller_premium_order_accepts_unregistered_numeric_id_but_not_username_or_self_sale(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
     reseller_id, buyer_id = 7001, 8002
     bot._save_json(bot.USERS_DATA_FILE, {"users": {
@@ -879,8 +879,14 @@ def test_reseller_premium_order_rejects_unapproved_seller_unregistered_buyer_and
     bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
         "user_id": reseller_id, "status": "approved", "commission_percent": 20,
     }}})
+    direct_id_order = bot.store_create_reseller_premium_order(
+        reseller_id, 7480586843, "premium-30", "Transfermóvil", "f" * 32,
+    )
+    assert direct_id_order["user_id"] == 7480586843
+    assert direct_id_order["buyer_name"] == "Usuario vinculado"
+    assert bot.store_claim_order_delivery(direct_id_order["id"], actor_id=77) is None
     assert bot.store_create_reseller_premium_order(
-        reseller_id, 9999, "premium-30", "Transfermóvil", "f" * 32,
+        reseller_id, "@no_registrado", "premium-30", "Transfermóvil", "b" * 32,
     ) == {"_error": "buyer_not_registered"}
     assert bot.store_create_reseller_premium_order(
         reseller_id, reseller_id, "premium-30", "Transfermóvil", "a" * 32,

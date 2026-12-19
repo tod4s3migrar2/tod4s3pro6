@@ -1741,8 +1741,10 @@ def store_create_app_premium_cash_order(user_id: int, plan_id: str, name: str,
 
 
 def store_resolve_registered_buyer_id(identifier: int | str) -> tuple[int | None, str | None]:
-    """Resolve a registered buyer by Telegram ID or the username stored by the bot."""
+    """Accept numeric Telegram IDs directly; resolve usernames from known Telegram profiles."""
     value = str(identifier or "").strip()
+    if re.fullmatch(r"[1-9]\d{0,19}", value):
+        return int(value), None
     try:
         with _USERS_DATA_LOCK:
             users = _load_json(USERS_DATA_FILE).get("users", {})
@@ -1750,9 +1752,6 @@ def store_resolve_registered_buyer_id(identifier: int | str) -> tuple[int | None
         return None, "buyer_lookup_unavailable"
     if not isinstance(users, dict):
         return None, "buyer_not_registered"
-    if re.fullmatch(r"[1-9]\d{0,19}", value):
-        entry = users.get(value)
-        return (int(value), None) if isinstance(entry, dict) else (None, "buyer_not_registered")
 
     username = value[1:] if value.startswith("@") else value
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", username):
