@@ -1334,7 +1334,8 @@ class StoreHandler(SimpleHTTPRequestHandler):
                 safe_reseller = None
                 if reseller and reseller.get("status") in {"approved", "suspended"}:
                     safe_reseller = {"status": str(reseller.get("status"))}
-                    for key in ("commission_percent", "balance_cup", "total_earned_cup", "total_paid_cup"):
+                    for key in ("commission_percent", "balance_cup", "total_earned_cup",
+                                "total_retained_cup", "total_paid_cup"):
                         try:
                             safe_reseller[key] = max(0, min(10_000_000_000, int(reseller.get(key, 0) or 0)))
                         except (TypeError, ValueError):
@@ -2107,6 +2108,10 @@ class StoreHandler(SimpleHTTPRequestHandler):
                 "ok": True, "order_id": str(order.get("id", "")),
                 "status": str(order.get("status", "awaiting_receipt")),
                 "amount_cup": int(order.get("amount_cup", 0) or 0),
+                "reseller_sale": (order.get("commission_settlement_mode") == "retained_at_source"
+                                  and int(order.get("reseller_user_id", 0) or 0) > 0),
+                "reseller_commission_cup": max(0, int(order.get("reseller_commission_cup", 0) or 0)),
+                "owner_amount_due_cup": max(0, int(order.get("owner_amount_due_cup", 0) or 0)),
                 "notified": notified,
             }, 200 if order.get("_idempotent_replay") else 201)
             return

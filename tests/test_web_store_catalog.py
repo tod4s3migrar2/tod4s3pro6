@@ -219,7 +219,8 @@ def test_mobile_premium_order_is_authenticated_and_sent_for_admin_review(app_ser
     order = {
         "id": "premium-order-1", "user_id": 4242, "status": "awaiting_receipt",
         "amount_cup": 500, "reseller_user_id": 777, "reseller_commission_percent": 20,
-        "reseller_commission_cup": 100,
+        "reseller_commission_cup": 100, "owner_amount_due_cup": 400,
+        "commission_settlement_mode": "retained_at_source",
     }
 
     def create(user_id, plan_id, name, username, method, request_id):
@@ -240,7 +241,8 @@ def test_mobile_premium_order_is_authenticated_and_sent_for_admin_review(app_ser
 
     assert payload == {
         "ok": True, "order_id": "premium-order-1", "status": "awaiting_receipt",
-        "amount_cup": 500, "notified": True,
+        "amount_cup": 500, "reseller_sale": True, "reseller_commission_cup": 100,
+        "owner_amount_due_cup": 400, "notified": True,
     }
     assert created == [(4242, "premium-30", "Ana", "ana", "Transfermóvil", "c" * 32)]
     assert notified == [order]
@@ -309,7 +311,10 @@ def test_reseller_status_is_authenticated_and_returns_only_safe_fields(app_serve
     called = []
     monkeypatch.setattr(web_store, "_RESELLER_STATUS_CHECKER", lambda user_id: called.append(user_id) or {
         "application": {"id": "a" * 16, "name": "Ana", "status": "pending", "contact": "private"},
-        "reseller": None, "default_commission_percent": 7, "reseller_link": "https://evil.example/steal",
+        "reseller": {"status": "approved", "commission_percent": 20, "balance_cup": 0,
+                     "total_earned_cup": 100, "total_retained_cup": 100,
+                     "total_paid_cup": 0, "private": "secret"},
+        "default_commission_percent": 7, "reseller_link": "https://evil.example/steal",
         "private_data": "secret",
     })
     with urlopen(_authorized(f"{app_server}/api/app/reseller/status"), timeout=3) as response:
@@ -318,6 +323,8 @@ def test_reseller_status_is_authenticated_and_returns_only_safe_fields(app_serve
     assert called == [4242]
     assert payload["application"] == {"id": "a" * 16, "name": "Ana", "status": "pending"}
     assert payload["default_commission_percent"] == 7
+    assert payload["reseller"]["total_retained_cup"] == 100
+    assert "private" not in payload["reseller"]
     assert payload["reseller_link"] == ""
     assert "private_data" not in payload
     with pytest.raises(HTTPError) as unauthenticated:

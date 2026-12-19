@@ -2485,8 +2485,15 @@ public final class MainActivity extends ComponentActivity {
                         ? "Transfermóvil" : "Saldo móvil";
                 submitAppPremiumOrder(selectedPlan, nameInput.getText().toString().trim(),
                         usernameInput.getText().toString().trim(), payment, premiumRequestId,
-                        orderId -> chooseReceiptAndShare(message + "\n\nID del pedido: " + orderId
-                                + "\nAdjunta aquí el comprobante para que el administrador lo revise."));
+                        order -> {
+                            if (order.optBoolean("reseller_sale", false)) {
+                                showPremiumResellerOrder(order, payment);
+                            } else {
+                                String orderId = order.optString("order_id", "");
+                                chooseReceiptAndShare(message + "\n\nID del pedido: " + orderId
+                                        + "\nAdjunta aquí el comprobante para que el administrador lo revise.");
+                            }
+                        });
             } else {
                 chooseReceiptAndShare(message);
             }
@@ -2504,8 +2511,15 @@ public final class MainActivity extends ComponentActivity {
                         ? "Transfermóvil" : "Saldo móvil";
                 submitAppPremiumOrder(selectedPlan, nameInput.getText().toString().trim(),
                         usernameInput.getText().toString().trim(), payment, premiumRequestId,
-                        orderId -> showPremiumAdminChooser(message + "\n\nPedido registrado: " + orderId
-                                + "\nAdjunta el comprobante para que el administrador verifique el pago."));
+                        order -> {
+                            if (order.optBoolean("reseller_sale", false)) {
+                                showPremiumResellerOrder(order, payment);
+                            } else {
+                                showPremiumAdminChooser(message + "\n\nPedido registrado: "
+                                        + order.optString("order_id", "")
+                                        + "\nAdjunta el comprobante para que el administrador verifique el pago.");
+                            }
+                        });
             } else {
                 showPremiumAdminChooser(message);
             }
@@ -2527,7 +2541,7 @@ public final class MainActivity extends ComponentActivity {
 
     private void submitAppPremiumOrder(String selectedPlan, String customerName, String telegramUsername,
                                       String paymentMethod, String requestId,
-                                      java.util.function.Consumer<String> onCreated) {
+                                      java.util.function.Consumer<JSONObject> onCreated) {
         Matcher planMatcher = Pattern.compile("Premium\\s+(\\d+)\\s+días").matcher(selectedPlan);
         if (!planMatcher.find()) {
             Toast.makeText(this, "No se pudo identificar el plan Premium.", Toast.LENGTH_LONG).show();
@@ -2548,7 +2562,7 @@ public final class MainActivity extends ComponentActivity {
                 if (!result.optBoolean("ok", false) || orderId.isEmpty()) {
                     throw new IllegalStateException("No se confirmó el registro del pedido.");
                 }
-                handler.post(() -> onCreated.accept(orderId));
+                handler.post(() -> onCreated.accept(result));
             } catch (Exception e) {
                 android.util.Log.w(LOG_TAG, "No se pudo registrar el pedido Premium de APK", e);
                 handler.post(() -> Toast.makeText(this,
@@ -2556,6 +2570,25 @@ public final class MainActivity extends ComponentActivity {
                         Toast.LENGTH_LONG).show());
             }
         }, "Tod4S3PremiumOrder").start();
+    }
+
+    private void showPremiumResellerOrder(JSONObject order, String paymentMethod) {
+        String orderId = order.optString("order_id", "");
+        int gross = Math.max(0, order.optInt("amount_cup", 0));
+        int commission = Math.max(0, order.optInt("reseller_commission_cup", 0));
+        int ownerDue = Math.max(0, order.optInt("owner_amount_due_cup", 0));
+        String instructions = "Pedido #" + orderId + " registrado.\n\n"
+                + "Paga " + gross + " CUP a tu revendedor por " + paymentMethod + ".\n"
+                + "El revendedor debe transferir " + ownerDue + " CUP al propietario y conserva "
+                + commission + " CUP de comisión.\n\n"
+                + "Comparte el ID del pedido con tu revendedor. El administrador verificará la recepción de "
+                + ownerDue + " CUP y solo entonces activará Premium. No envíes los " + gross
+                + " CUP al propietario.";
+        new AlertDialog.Builder(this)
+                .setTitle("Pedido para revendedor")
+                .setMessage(instructions)
+                .setPositiveButton("Entendido", null)
+                .show();
     }
 
     private void showPremiumAdminChooser(String message) {
@@ -3020,7 +3053,8 @@ public final class MainActivity extends ComponentActivity {
                     if (active) {
                         statusLine.setText("Aprobado · Comisión " + reseller.optInt("commission_percent", 0)
                                 + "% · Saldo " + reseller.optInt("balance_cup", 0) + " CUP · Generado "
-                                + reseller.optInt("total_earned_cup", 0) + " CUP");
+                                + reseller.optInt("total_earned_cup", 0) + " CUP · Retenido "
+                                + reseller.optInt("total_retained_cup", 0) + " CUP");
                         form.setVisibility(View.GONE);
                         linkLine.setText(link.isEmpty() ? "Enlace personal no disponible." : "Enlace personal:\n" + link);
                     } else if (suspended) {

@@ -704,6 +704,8 @@ def test_apk_premium_reseller_split_requires_admin_verified_delivery(monkeypatch
     assert rejected["reseller_user_id"] == reseller_id
     assert rejected["reseller_commission_percent"] == 20
     assert rejected["reseller_commission_cup"] == 100
+    assert rejected["owner_amount_due_cup"] == 400
+    assert rejected["commission_settlement_mode"] == "retained_at_source"
     assert rejected["amount_referral"] == 0
     assert bot.store_reseller_public_status(reseller_id)["reseller"]["balance_cup"] == 0
     bot.store_update_order(rejected["id"], status="rejected", rejected_by=77)
@@ -717,11 +719,17 @@ def test_apk_premium_reseller_split_requires_admin_verified_delivery(monkeypatch
     assert "7001" in notice
     assert "100 CUP" in notice and "20%" in notice
     assert "400 CUP" in notice
+    assert "revendedor: 500 CUP" in notice
+    buyer_text = bot.store_cash_order_user_text(approved)
+    assert "revendedor: 500 CUP" in buyer_text
+    assert "propietario: 400 CUP" in buyer_text
+    assert "conserva" in buyer_text and "100 CUP" in buyer_text
     monkeypatch.setattr(bot, "store_admin_ids", lambda: [999])
     mock_bot = SimpleNamespace(send_message=AsyncMock(), copy_message=AsyncMock())
     asyncio.run(bot.notify_store_admins(mock_bot, approved))
     initial_notice = mock_bot.send_message.await_args.kwargs
-    assert "Comprobante: pendiente" in initial_notice["text"]
+    assert "Transferencia del" in initial_notice["text"]
+    assert "pendiente" in initial_notice["text"] and "recibir" in initial_notice["text"]
     assert "400 CUP" in initial_notice["text"]
     assert [button.callback_data for button in _buttons(initial_notice["reply_markup"])] == [
         f"admin:premium:open:{approved['id']}"
@@ -730,6 +738,10 @@ def test_apk_premium_reseller_split_requires_admin_verified_delivery(monkeypatch
     approved = bot.store_update_order(
         approved["id"], status="receipt_received", receipt_verified_by=77,
     )
+    assert bot.store_claim_order_delivery(approved["id"], actor_id=77) is None
+    approved = bot.store_update_order(
+        approved["id"], owner_payment_verified=True, owner_payment_verified_cup=400,
+    )
     asyncio.run(bot.notify_store_admins(mock_bot, approved))
     approval_callbacks = [button.callback_data for button in
                           _buttons(mock_bot.send_message.await_args.kwargs["reply_markup"])]
@@ -737,15 +749,52 @@ def test_apk_premium_reseller_split_requires_admin_verified_delivery(monkeypatch
         f"admin:premium:approve:{approved['id']}", f"admin:premium:reject:{approved['id']}",
     ]
     assert bot.store_reseller_public_status(reseller_id)["reseller"]["balance_cup"] == 0
+    claimed = bot.store_claim_order_delivery(approved["id"], actor_id=77)
+    assert claimed["status"] == "delivery_in_progress"
     bot.store_update_order(approved["id"], status="delivered")
     bot.store_update_order(approved["id"], status="delivered")
     profile = bot.store_reseller_public_status(reseller_id)["reseller"]
     ledger = bot._load_json(bot.STORE_DATA_FILE)["reseller_commission_ledger"]
-    assert profile["balance_cup"] == 100
+    assert profile["balance_cup"] == 0
     assert profile["total_earned_cup"] == 100
+    assert profile["total_retained_cup"] == 100
+    assert bot.store_reseller_mark_paid(reseller_id, 77) is None
+    profile_text, _ = bot.store_reseller_profile_text({"user_id": reseller_id, **profile})
+    assert "ventas Premium: 100 CUP" in profile_text
     assert len(ledger) == 1
+    assert ledger[approved["id"]]["settlement_mode"] == "retained_at_source"
+    assert ledger[approved["id"]]["owner_amount_due_cup"] == 400
     assert bot.store_order(approved["id"])["reseller_commission_credited"] is True
     assert bot._load_json(bot.USERS_DATA_FILE)["users"][str(buyer_id)]["referred_by"] == 9003
+
+
+def test_legacy_apk_reseller_order_keeps_direct_payment_flow(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    reseller_id, buyer_id = 7001, 8002
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {str(buyer_id): {
+        "reseller_referred_by": reseller_id,
+    }}})
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
+        "user_id": reseller_id, "status": "approved", "commission_percent": 20,
+    }}})
+    order = bot.store_create_app_premium_cash_order(
+        buyer_id, "premium-30", "Comprador", "buyer", "Transfermóvil", "c" * 32,
+    )
+
+    data = bot._store_read()
+    stored = next(row for row in data["orders"] if row["id"] == order["id"])
+    stored.pop("commission_settlement_mode", None)
+    stored.pop("owner_amount_due_cup", None)
+    bot._store_write(data)
+    legacy = bot.store_order(order["id"])
+
+    assert bot._is_retained_reseller_premium_order(legacy) is False
+    notice = bot.store_order_notice_text(legacy)
+    assert "Comprobante:" in notice and "pendiente" in notice
+    assert "El cliente paga al revendedor" not in notice
+    assert "comprobante" in bot.store_cash_order_user_text(legacy).lower()
+    verified = bot.store_update_order(legacy["id"], status="receipt_received")
+    assert bot.store_claim_order_delivery(verified["id"], actor_id=77) is not None
 
 
 def test_reseller_applications_are_idempotent_and_commission_is_configurable(monkeypatch, tmp_path):

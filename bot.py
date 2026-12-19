@@ -1041,6 +1041,7 @@ def store_reseller_review(application_id: str, action: str, admin_id: int) -> di
                 "status": "approved", "commission_percent": max(1, min(50, rate)),
                 "balance_cup": max(0, int(previous.get("balance_cup", 0) or 0)),
                 "total_earned_cup": max(0, int(previous.get("total_earned_cup", 0) or 0)),
+                "total_retained_cup": max(0, int(previous.get("total_retained_cup", 0) or 0)),
                 "total_paid_cup": max(0, int(previous.get("total_paid_cup", 0) or 0)),
                 "approved_at": now, "approved_by": int(admin_id),
             }
@@ -1109,7 +1110,8 @@ def store_reseller_public_status(user_id: int) -> dict:
         safe_profile = None
         if isinstance(profile, dict) and profile.get("status") in {"approved", "suspended"}:
             safe_profile = {key: profile.get(key) for key in (
-                "status", "commission_percent", "balance_cup", "total_earned_cup", "total_paid_cup", "approved_at"
+                "status", "commission_percent", "balance_cup", "total_earned_cup",
+                "total_retained_cup", "total_paid_cup", "approved_at"
             )}
         return {"application": safe_app, "reseller": safe_profile,
                 "default_commission_percent": store_reseller_default_commission_percent()}
@@ -1177,6 +1179,7 @@ def store_reseller_profile_text(profile: dict) -> tuple[str, InlineKeyboardMarku
              f"Comisión: {int(profile.get('commission_percent', 0) or 0)}%",
              f"Saldo pendiente: {int(profile.get('balance_cup', 0) or 0)} CUP",
              f"Total generado: {int(profile.get('total_earned_cup', 0) or 0)} CUP",
+             f"Comisión retenida en ventas Premium: {int(profile.get('total_retained_cup', 0) or 0)} CUP",
              f"Total liquidado: {int(profile.get('total_paid_cup', 0) or 0)} CUP"]
     toggle = "suspend" if status == "approved" else "activate"
     label = "⏸ suspender" if status == "approved" else "▶️ reactivar"
@@ -1683,6 +1686,11 @@ def store_create_cash_order(user_id: int, item_id: str, name: str, username: str
             "status": "processing" if amount_cup == 0 else "awaiting_method",
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
+        if reseller_id and item.get("kind") == "premium":
+            order.update({
+                "commission_settlement_mode": "retained_at_source",
+                "owner_amount_due_cup": max(0, amount_cup - reseller_commission),
+            })
         if request_id:
             order["idempotency_key"] = request_id
         orders.insert(0, order)
@@ -1751,6 +1759,17 @@ def store_order(order_id: str) -> dict | None:
                      if isinstance(order, dict) and str(order.get("id")) == str(order_id)), None)
 
 
+def _is_retained_reseller_premium_order(order: dict | None) -> bool:
+    if not isinstance(order, dict) or order.get("commission_settlement_mode") != "retained_at_source":
+        return False
+    item = order.get("item", {})
+    try:
+        reseller_id = int(order.get("reseller_user_id", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(item, dict) and item.get("kind") == "premium" and reseller_id > 0
+
+
 def store_update_order(order_id: str, **fields) -> dict | None:
     with _STORE_LOCK:
         data = _store_read()
@@ -1777,11 +1796,19 @@ def store_update_order(order_id: str, **fields) -> dict | None:
                     profile = profiles.get(str(reseller_id)) if isinstance(profiles, dict) else None
                     if (amount > 0 and isinstance(ledger, dict) and str(order_id) not in ledger
                             and isinstance(profile, dict)):
-                        profile["balance_cup"] = max(0, int(profile.get("balance_cup", 0) or 0)) + amount
+                        retained_at_source = order.get("commission_settlement_mode") == "retained_at_source"
+                        if retained_at_source:
+                            profile["total_retained_cup"] = max(
+                                0, int(profile.get("total_retained_cup", 0) or 0)
+                            ) + amount
+                        else:
+                            profile["balance_cup"] = max(0, int(profile.get("balance_cup", 0) or 0)) + amount
                         profile["total_earned_cup"] = max(0, int(profile.get("total_earned_cup", 0) or 0)) + amount
                         ledger[str(order_id)] = {
                             "order_id": str(order_id), "reseller_user_id": reseller_id,
                             "buyer_user_id": user_id, "amount_cup": amount,
+                            "settlement_mode": str(order.get("commission_settlement_mode", "payable_balance")),
+                            "owner_amount_due_cup": max(0, int(order.get("owner_amount_due_cup", 0) or 0)),
                             "created_at": datetime.now(timezone.utc).isoformat(),
                         }
                         order["reseller_commission_credited"] = True
@@ -1803,6 +1830,11 @@ def store_claim_order_delivery(order_id: str, actor_id: int | None = None) -> di
             if not isinstance(order, dict) or str(order.get("id")) != str(order_id):
                 continue
             if order.get("status") not in allowed:
+                return None
+            if (_is_retained_reseller_premium_order(order)
+                    and (order.get("owner_payment_verified") is not True
+                         or int(order.get("owner_payment_verified_cup", 0) or 0)
+                         != int(order.get("owner_amount_due_cup", 0) or 0))):
                 return None
             now = datetime.now(timezone.utc).isoformat()
             order.update({
@@ -4454,6 +4486,17 @@ def store_cash_order_user_text(order: dict) -> str:
     original = max(0, int(order.get("original_price_cup", order.get("amount_cup", 0)) or 0))
     amount = max(0, int(order.get("amount_cup", 0) or 0))
     label = "Plan" if item.get("kind") == "premium" else "Artículo"
+    if _is_retained_reseller_premium_order(order):
+        commission = max(0, int(order.get("reseller_commission_cup", 0) or 0))
+        owner_due = max(0, int(order.get("owner_amount_due_cup", amount - commission) or 0))
+        return card("👑 Premium por revendedor", [
+            f"Plan: {item.get('title', 'Premium')}",
+            f"Precio que pagas a tu revendedor: {amount} CUP",
+            f"El revendedor transfiere al propietario: {owner_due} CUP",
+            f"El revendedor conserva: {commission} CUP de comisión",
+            "Elige el método con tu revendedor y comparte con él el ID del pedido.",
+            "El plan se activa únicamente después de que el propietario confirme la recepción de los CUP enviados por el revendedor.",
+        ])
     lines = [f"{label}: {item.get('title', 'Producto')}", f"Precio original: {original} CUP"]
     if discount:
         lines += [f"Puntos usados: {points}", f"Descuento aplicado: {discount} CUP"]
@@ -4653,7 +4696,9 @@ def store_order_notice_text(order: dict, title: str | None = None) -> str:
     if order.get("payment_source") == "apk":
         lines.append("Origen: solicitud enviada desde la APK")
         if order.get("status") == "awaiting_receipt":
-            lines.append("Comprobante: pendiente de recibir y verificar manualmente")
+            lines.append("Transferencia del revendedor: pendiente de recibir y verificar manualmente"
+                         if _is_retained_reseller_premium_order(order)
+                         else "Comprobante: pendiente de recibir y verificar manualmente")
     if ("original_price_cup" in order
             or ("amount_cup" in order and order.get("amount_cup") not in (None, 0))):
         original = max(0, int(order.get("original_price_cup", order["amount_cup"]) or 0))
@@ -4666,7 +4711,17 @@ def store_order_notice_text(order: dict, title: str | None = None) -> str:
         reseller_id = int(order.get("reseller_user_id", 0) or 0)
         reseller_fee = max(0, int(order.get("reseller_commission_cup", 0) or 0))
         reseller_rate = max(0, int(order.get("reseller_commission_percent", 0) or 0))
-        if is_premium and reseller_id and reseller_fee:
+        if _is_retained_reseller_premium_order(order) and reseller_fee:
+            owner_due = max(0, int(order.get("owner_amount_due_cup", int(order["amount_cup"]) - reseller_fee) or 0))
+            lines.append(f"Revendedor: ID Telegram {reseller_id}")
+            lines.append(f"El cliente paga al revendedor: {int(order['amount_cup'])} CUP")
+            lines.append(f"El revendedor transfiere al propietario: {owner_due} CUP")
+            lines.append(f"Comisión que el revendedor conserva: {reseller_fee} CUP ({reseller_rate}%)")
+            if order.get("buyer_receipt_received_at"):
+                lines.append("Comprobante del comprador recibido; no sustituye la verificación de la transferencia del revendedor.")
+            if order.get("status") == "awaiting_receipt":
+                lines.append(f"Pendiente: confirmar que se recibieron {owner_due} CUP antes de activar Premium.")
+        elif is_premium and reseller_id and reseller_fee:
             lines.append(f"Revendedor: ID Telegram {reseller_id}")
             lines.append(f"Comisión reseller: {reseller_fee} CUP ({reseller_rate}%)")
             lines.append(f"Restante para el propietario: {max(0, int(order['amount_cup']) - reseller_fee)} CUP")
@@ -4771,11 +4826,16 @@ async def handle_store_cash_order_choice(query, context, item_id: str, use_purch
         return
     await query.answer()
     no_payment_due = int(order.get("amount_cup", 0) or 0) == 0
+    reseller_premium = _is_retained_reseller_premium_order(order)
     await edit_query_message_text(
         query.message, store_cash_order_user_text(order),
         reply_markup=(InlineKeyboardMarkup([]) if no_payment_due else
-                      InlineKeyboardMarkup(payment_details_keyboard() + [list(row) for row in
-                                                      store_payment_method_keyboard(order["id"]).inline_keyboard])),
+                      InlineKeyboardMarkup(
+                          [list(row) for row in store_payment_method_keyboard(order["id"]).inline_keyboard]
+                          if reseller_premium else
+                          payment_details_keyboard() + [list(row) for row in
+                                                        store_payment_method_keyboard(order["id"]).inline_keyboard]
+                      )),
     )
     if no_payment_due:
         success, message = await deliver_store_order(context.bot, order)
@@ -8315,6 +8375,27 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         order = store_update_order(order_id, method=method, status="awaiting_receipt")
         await query.answer()
+        reseller_premium = _is_retained_reseller_premium_order(order)
+        if reseller_premium:
+            amount = max(0, int(order.get("amount_cup", 0) or 0))
+            commission = max(0, int(order.get("reseller_commission_cup", 0) or 0))
+            owner_due = max(0, int(order.get("owner_amount_due_cup", amount - commission) or 0))
+            text = card("👑 paga a tu revendedor", [
+                f"Pedido: {order_id}",
+                f"Plan: {order['item']['title']}",
+                f"Paga {amount} CUP a tu revendedor mediante {method}.",
+                f"El revendedor transfiere {owner_due} CUP al propietario y conserva {commission} CUP.",
+                f"El propietario verificará la transferencia de {owner_due} CUP antes de activar Premium.",
+                "Comparte con tu revendedor el ID del pedido.",
+            ])
+            await edit_query_message_text(
+                query.message, text,
+                reply_markup=InlineKeyboardMarkup([[
+                    btn("❌ cancelar pedido", callback_data=f"store:cancel:{order_id}")
+                ]]),
+            )
+            await notify_store_admins(context.bot, order)
+            return
         await edit_query_message_text(
             query.message,
             card("🧾 envía el comprobante", [
@@ -9020,9 +9101,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if order.get("status") == "receipt_received":
                 rows.append([btn("❌ rechazar pedido", callback_data=f"{action_prefix}:reject:{order_id}")])
             if order.get("status") in STORE_OPEN_STATUSES:
-                if (order.get("payment_source") == "apk"
+                reseller_sale = _is_retained_reseller_premium_order(order)
+                if ((order.get("payment_source") == "apk" or reseller_sale)
                         and order.get("status") == "awaiting_receipt"):
-                    rows.append([btn("✅ Comprobante revisado; confirmar pago",
+                    due = max(0, int(order.get("owner_amount_due_cup", 0) or 0))
+                    label = (f"✅ Confirmé recibir {due} CUP" if reseller_sale
+                             else "✅ Comprobante revisado; confirmar pago")
+                    rows.append([btn(label,
                                      callback_data=f"admin:premium:receipt:{order_id}")])
                 rows.append([btn("🔄 actualizar estado", callback_data=f"{action_prefix}:open:{order_id}")])
             rows.append([btn("⬅️ gestión de la Tienda", callback_data="admin:store")])
@@ -9037,19 +9122,28 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if query.data.startswith("admin:premium:receipt:"):
             order_id = query.data.rsplit(":", 1)[-1]
             order = store_order(order_id)
-            if (not order or order.get("payment_source") != "apk"
+            reseller_sale = _is_retained_reseller_premium_order(order)
+            if (not order or (order.get("payment_source") != "apk" and not reseller_sale)
                     or order.get("status") != "awaiting_receipt"
                     or order.get("item", {}).get("kind") != "premium"):
                 await query.answer(sc("El pedido ya no espera comprobante."), show_alert=True)
                 return
+            owner_due = max(0, int(order.get("owner_amount_due_cup", 0) or 0))
+            reseller_fee = max(0, int(order.get("reseller_commission_cup", 0) or 0))
+            gross = max(0, int(order.get("amount_cup", 0) or 0))
+            if reseller_sale and (owner_due <= 0 or owner_due + reseller_fee != gross):
+                await query.answer(sc("El reparto del pedido no cuadra; no se puede activar."), show_alert=True)
+                return
             verified = store_update_order(
                 order_id, status="receipt_received", receipt_verified_by=int(user.id),
                 receipt_verified_at=datetime.now(timezone.utc).isoformat(),
+                owner_payment_verified=bool(reseller_sale),
+                owner_payment_verified_cup=owner_due if reseller_sale else 0,
             )
             if not verified:
                 await query.answer(sc("No se pudo actualizar el pedido."), show_alert=True)
                 return
-            await query.answer(sc("Pago confirmado; ahora puedes aprobar la activación."))
+            await query.answer(sc("Transferencia confirmada; ahora puedes aprobar la activación."))
             await notify_store_admins(context.bot, verified)
             await edit_query_message_text(
                 query.message,
@@ -9066,6 +9160,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             order = store_order(order_id)
             if not order or order.get("status") not in {"receipt_received", "delivery_failed"}:
                 await query.answer(sc("El pedido no está pendiente de verificación."), show_alert=True)
+                return
+            if (_is_retained_reseller_premium_order(order)
+                    and (order.get("owner_payment_verified") is not True
+                         or int(order.get("owner_payment_verified_cup", 0) or 0)
+                         != int(order.get("owner_amount_due_cup", 0) or 0))):
+                await query.answer(sc("Confirma primero la recepción de la transferencia del revendedor."), show_alert=True)
                 return
             await query.answer(sc("Verificando y entregando…"))
             success, detail = await deliver_store_order(context.bot, order, actor_id=user.id)
@@ -11624,6 +11724,25 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await message.reply_text(sc("Envía el comprobante como foto o documento."))
             return
         file_obj = media[-1] if media_type == "photo" else message.document
+        if _is_retained_reseller_premium_order(pending_order):
+            order = store_update_order(
+                str(pending_order["id"]),
+                buyer_receipt_file_id=str(getattr(file_obj, "file_id", "")),
+                buyer_receipt_type=media_type,
+                buyer_receipt_filename=str(getattr(file_obj, "file_name", "") or "")[:180],
+                buyer_receipt_received_at=datetime.now(timezone.utc).isoformat(),
+            )
+            if not order:
+                await message.reply_text(sc("No se pudo registrar el comprobante. Inténtalo de nuevo."))
+                return
+            await notify_store_admins(context.bot, order, receipt_message=message)
+            owner_due = max(0, int(order.get("owner_amount_due_cup", 0) or 0))
+            await message.reply_text(card("✅ comprobante del comprador recibido", [
+                f"Pedido: {order['id']}",
+                "Este comprobante no confirma la transferencia del revendedor al propietario.",
+                f"El administrador debe verificar la recepción de {owner_due} CUP antes de activar Premium.",
+            ]))
+            return
         order = store_update_order(
             str(pending_order["id"]), status="receipt_received",
             receipt_file_id=str(getattr(file_obj, "file_id", "")),
