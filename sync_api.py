@@ -20,6 +20,37 @@ _PAIRING_TTL = 10 * 60
 _TOKEN_TTL = 365 * 24 * 60 * 60  # caduca tras un año sin actividad, no desde el pairing inicial
 
 
+def configure_state_file(path: str | Path) -> None:
+    """Use the bot's final persistent path, preserving existing state on first migration."""
+    global STATE_FILE
+    target = Path(path)
+    with _LOCK:
+        current = Path(STATE_FILE)
+        if current.resolve() == target.resolve():
+            return
+        if not target.exists() and current.exists():
+            # Preserve issued activation hashes when configuration is loaded after
+            # this module or when the bot has to fall back to its writable data dir.
+            payload = current.read_bytes()
+            json.loads(payload)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix="sync_app_migrate_", suffix=".json", dir=str(target.parent)
+            )
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, target)
+            finally:
+                try:
+                    os.unlink(tmp_name)
+                except FileNotFoundError:
+                    pass
+        STATE_FILE = target
+
+
 def _default_state() -> dict[str, Any]:
     return {"pairings": {}, "tokens": {}, "deliveries": {}, "premium_activations": {},
             "app_bans": {"users": {}, "devices": {}}, "app_ban_history": [],

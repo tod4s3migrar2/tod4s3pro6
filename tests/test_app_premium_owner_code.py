@@ -1,6 +1,12 @@
 import bot
 
 
+def test_premium_activation_state_uses_backup_file():
+    from pathlib import Path
+
+    assert bot.sync_api.STATE_FILE == Path(bot.SYNC_APP_STATE_FILE)
+
+
 def test_creator_owner_receives_permanent_app_premium_token(monkeypatch):
     captured = {}
     monkeypatch.setattr(bot, "is_owner", lambda user_id: int(user_id) == 7777)

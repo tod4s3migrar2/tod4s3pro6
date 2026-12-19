@@ -8,6 +8,40 @@ from threading import Thread
 from urllib.request import Request, urlopen
 
 
+def test_configure_state_file_migrates_existing_premium_grant(tmp_path, monkeypatch):
+    previous = tmp_path / "old" / "sync_app.json"
+    target = tmp_path / "persistent" / "sync_app.json"
+    monkeypatch.setattr(sync_api, "STATE_FILE", previous)
+    expires = "2099-07-01T12:00:00+00:00"
+    code = sync_api.issue_premium_activation_token(4242, expires)
+
+    sync_api.configure_state_file(target)
+
+    assert sync_api.STATE_FILE == target
+    assert target.exists()
+    assert sync_api.claim_premium_activation_token(code, 4242, "device-4242", expires) == (
+        True, "verified",
+    )
+    assert sync_api.claim_premium_activation_token(code, 4343, "device-other", expires) == (
+        False, "invalid_token",
+    )
+
+
+def test_configure_state_file_does_not_overwrite_existing_target(tmp_path, monkeypatch):
+    previous = tmp_path / "old" / "sync_app.json"
+    target = tmp_path / "persistent" / "sync_app.json"
+    monkeypatch.setattr(sync_api, "STATE_FILE", previous)
+    previous.parent.mkdir(parents=True)
+    target.parent.mkdir(parents=True)
+    previous.write_text(json.dumps({"premium_activations": {"42": {"token_hash": "old"}}}))
+    target.write_text(json.dumps({"premium_activations": {"42": {"token_hash": "current"}}}))
+
+    sync_api.configure_state_file(target)
+
+    assert sync_api.STATE_FILE == target
+    assert sync_api._read()["premium_activations"]["42"]["token_hash"] == "current"
+
+
 def test_active_app_token_expires_after_inactivity_not_from_pairing_date(tmp_path, monkeypatch):
     monkeypatch.setattr(sync_api, "STATE_FILE", tmp_path / "sync_app.json")
     now = 2_000_000_000

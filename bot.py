@@ -397,6 +397,7 @@ TODUS_USERS_FILE = os.getenv("TODUS_USERS_FILE", str(DATA_DIR / "todus_users.jso
 TODUS_AUTH_FILE = os.getenv("TODUS_AUTH_FILE", str(DATA_DIR / "todus_auth.json"))
 TODUS_SENT_MESSAGES_FILE = os.getenv("TODUS_SENT_MESSAGES_FILE", str(DATA_DIR / "todus_sent_messages.json"))
 SYNC_APP_STATE_FILE = os.getenv("SYNC_APP_STATE_FILE", str(DATA_DIR / "sync_app.json"))
+sync_api.configure_state_file(SYNC_APP_STATE_FILE)
 AI_ACCOUNTS_FILE = os.getenv("AI_ACCOUNTS_FILE", str(DATA_DIR / "ai_app_accounts.json"))
 SECONDARY_AI_BOT_STATE_FILE = os.getenv(
     "SECONDARY_AI_BOT_STATE_FILE", str(DATA_DIR / "secondary_ai_bot_state.json")
