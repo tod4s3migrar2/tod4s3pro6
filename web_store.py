@@ -55,6 +55,9 @@ _STORE_ORDERS: Callable[[int], list[dict]] | None = None
 _STORE_ORDER: Callable[[int, str], dict | None] | None = None
 _REFERRAL_LINK_CHECKER: Callable[[int], str] | None = None
 _RESELLER_STATUS_CHECKER: Callable[[int], dict] | None = None
+_RESELLER_RECEIPTS_LISTER: Callable[[int], dict] | None = None
+_RESELLER_RECEIPT_HIDER: Callable[[int, str], bool] | None = None
+_RESELLER_RECEIPT_REISSUER: Callable[[int, str], dict] | None = None
 _RESELLER_APPLICATION_SUBMITTER: Callable[[int, str, str, str, str], tuple[dict | None, str]] | None = None
 _RESELLER_APPLICATION_NOTIFIER: Callable[[dict], bool] | None = None
 _STORE_DOWNLOAD_KEYS: dict[str, tuple[int, str, float]] = {}
@@ -113,6 +116,9 @@ def configure_store_runtime(
     cash_order_notifier: Callable[[dict], bool] | None = None,
     referral_link_checker: Callable[[int], str] | None = None,
     reseller_status_checker: Callable[[int], dict] | None = None,
+    reseller_receipts_lister: Callable[[int], dict] | None = None,
+    reseller_receipt_hider: Callable[[int, str], bool] | None = None,
+    reseller_receipt_reissuer: Callable[[int, str], dict] | None = None,
     reseller_application_submitter: Callable[[int, str, str, str, str], tuple[dict | None, str]] | None = None,
     reseller_application_notifier: Callable[[dict], bool] | None = None,
     app_premium_order_creator: Callable[[int, str, str, str | None, str, str], dict | None] | None = None,
@@ -123,12 +129,16 @@ def configure_store_runtime(
     """Attach store operations to the running bot loop after the HTTP server starts."""
     global _STORE_DELIVER_ORDER, _STORE_CASH_ORDER_NOTIFIER, _REFERRAL_LINK_CHECKER
     global _RESELLER_STATUS_CHECKER, _RESELLER_APPLICATION_SUBMITTER, _RESELLER_APPLICATION_NOTIFIER
+    global _RESELLER_RECEIPTS_LISTER, _RESELLER_RECEIPT_HIDER, _RESELLER_RECEIPT_REISSUER
     global _STORE_APP_PREMIUM_ORDER, _STORE_APP_PREMIUM_ORDER_NOTIFIER
     global _STORE_RESELLER_PREMIUM_ORDER, _STORE_RESELLER_PREMIUM_ORDER_NOTIFIER
     _STORE_DELIVER_ORDER = deliver_order
     _STORE_CASH_ORDER_NOTIFIER = cash_order_notifier
     _REFERRAL_LINK_CHECKER = referral_link_checker
     _RESELLER_STATUS_CHECKER = reseller_status_checker
+    _RESELLER_RECEIPTS_LISTER = reseller_receipts_lister
+    _RESELLER_RECEIPT_HIDER = reseller_receipt_hider
+    _RESELLER_RECEIPT_REISSUER = reseller_receipt_reissuer
     _RESELLER_APPLICATION_SUBMITTER = reseller_application_submitter
     _RESELLER_APPLICATION_NOTIFIER = reseller_application_notifier
     _STORE_APP_PREMIUM_ORDER = app_premium_order_creator
@@ -1369,6 +1379,56 @@ class StoreHandler(SimpleHTTPRequestHandler):
             except Exception:
                 self._json_response({"ok": False, "error": "reseller_unavailable"}, 503)
             return
+        if path == "/api/app/reseller/receipts":
+            authorization = self.headers.get("Authorization", "")
+            token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+            identity, error, status = _authorize_app_token(token)
+            if error:
+                self._json_response(error, status)
+                return
+            if _RESELLER_RECEIPTS_LISTER is None:
+                self._json_response({"ok": False, "error": "reseller_receipts_unavailable"}, 503)
+                return
+            try:
+                result = _RESELLER_RECEIPTS_LISTER(int(identity["user_id"]))
+                role = result.get("role") if isinstance(result, dict) else "denied"
+                if role not in {"owner", "reseller"}:
+                    self._json_response({"ok": False, "error": "reseller_receipts_forbidden"}, 403)
+                    return
+                safe_receipts = []
+                raw_receipts = result.get("receipts", [])
+                for receipt in raw_receipts[:100] if isinstance(raw_receipts, list) else []:
+                    if not isinstance(receipt, dict):
+                        continue
+                    order_id = str(receipt.get("order_id") or "")
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", order_id):
+                        continue
+                    try:
+                        buyer_id = int(receipt.get("buyer_id", 0) or 0)
+                        days = max(0, min(3650, int(receipt.get("days", 0) or 0)))
+                    except (TypeError, ValueError):
+                        continue
+                    if buyer_id <= 0:
+                        continue
+                    code = str(receipt.get("activation_code") or "")
+                    if not re.fullmatch(r"T4S3-[A-F0-9]{24}", code):
+                        code = ""
+                    safe_receipts.append({
+                        "order_id": order_id,
+                        "buyer_id": buyer_id,
+                        "buyer_name": str(receipt.get("buyer_name") or "Usuario")[:80],
+                        "buyer_username": str(receipt.get("buyer_username") or "")[:40],
+                        "plan_title": str(receipt.get("plan_title") or "Premium")[:80],
+                        "days": days,
+                        "status": str(receipt.get("status") or "")[:24],
+                        "created_at": str(receipt.get("created_at") or "")[:40],
+                        "activation_code": code,
+                        "can_reissue": bool(role == "owner" and receipt.get("can_reissue") and not code),
+                    })
+                self._json_response({"ok": True, "role": role, "receipts": safe_receipts})
+            except Exception:
+                self._json_response({"ok": False, "error": "reseller_receipts_unavailable"}, 503)
+            return
         if path == "/api/app/store/photo":
             authorization = self.headers.get("Authorization", "")
             token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
@@ -1696,6 +1756,7 @@ class StoreHandler(SimpleHTTPRequestHandler):
             "/api/app/premium/claim", "/api/app/support", "/api/app/ai/chat", "/api/app/ai/chat/stream",
             "/api/app/store/order", "/api/app/store/redeem", "/api/app/premium/order",
             "/api/app/reseller/apply", "/api/app/reseller/order",
+            "/api/app/reseller/receipts/hide", "/api/app/reseller/receipts/reissue",
             "/api/app/nikudaria/agent",
             "/api/app/update-decline", "/api/app/device-status", "/api/app/compress",
             "/api/app/announcements/respond", "/api/app/announcements/dismiss",
@@ -1838,6 +1899,54 @@ class StoreHandler(SimpleHTTPRequestHandler):
             return
         token = self.headers.get("Authorization", "")
         token = token[7:].strip() if token.lower().startswith("bearer ") else ""
+        if parsed.path in {"/api/app/reseller/receipts/hide", "/api/app/reseller/receipts/reissue"}:
+            identity, error, status = _authorize_app_token(token)
+            if error:
+                self._json_response(error, status)
+                return
+            order_id = body.get("order_id")
+            if not isinstance(order_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", order_id):
+                self._json_response({"ok": False, "error": "invalid_order_id"}, 400)
+                return
+            viewer_id = int(identity["user_id"])
+            if parsed.path.endswith("/hide"):
+                if _RESELLER_RECEIPT_HIDER is None:
+                    self._json_response({"ok": False, "error": "reseller_receipts_unavailable"}, 503)
+                    return
+                try:
+                    hidden = bool(_RESELLER_RECEIPT_HIDER(viewer_id, order_id))
+                except Exception:
+                    hidden = False
+                if not hidden:
+                    self._json_response({"ok": False, "error": "receipt_not_found"}, 404)
+                    return
+                self._json_response({"ok": True, "hidden": True})
+                return
+            if _RESELLER_RECEIPT_REISSUER is None:
+                self._json_response({"ok": False, "error": "reseller_receipts_unavailable"}, 503)
+                return
+            try:
+                result = _RESELLER_RECEIPT_REISSUER(viewer_id, order_id)
+            except Exception:
+                result = {"_error": "receipt_reissue_unavailable"}
+            if not isinstance(result, dict) or result.get("_error"):
+                reason = result.get("_error", "receipt_reissue_unavailable") if isinstance(result, dict) else "receipt_reissue_unavailable"
+                error_status = {
+                    "forbidden": 403,
+                    "order_not_found": 404,
+                    "order_not_eligible": 409,
+                    "receipt_code_already_available": 409,
+                    "premium_not_active": 409,
+                    "receipt_storage_unavailable": 503,
+                }.get(reason, 503)
+                self._json_response({"ok": False, "error": reason}, error_status)
+                return
+            code = str(result.get("activation_code") or "")
+            if not re.fullmatch(r"T4S3-[A-F0-9]{24}", code) or result.get("order_id") != order_id:
+                self._json_response({"ok": False, "error": "receipt_reissue_unavailable"}, 503)
+                return
+            self._json_response({"ok": True, "order_id": order_id, "activation_code": code})
+            return
         if parsed.path == "/api/app/reseller/order":
             identity, error, status = _authorize_app_token(token)
             if error:

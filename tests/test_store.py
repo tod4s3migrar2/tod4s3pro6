@@ -13,6 +13,8 @@ def _use_store_files(monkeypatch, tmp_path):
     monkeypatch.setattr(bot, "USERS_DATA_FILE", str(tmp_path / "users.json"))
     monkeypatch.setattr(bot, "PLAN_DATA_FILE", str(tmp_path / "plans.json"))
     monkeypatch.setattr(bot, "ADMIN_AUDIT_FILE", str(tmp_path / "admin_audit.json"))
+    monkeypatch.setattr(bot.sync_api, "STATE_FILE", tmp_path / "sync_app.json")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "unit-test-telegram-secret")
 
 
 def _buttons(markup):
@@ -861,6 +863,159 @@ def test_reseller_created_premium_order_verifies_owner_payment_before_activation
     assert profile["total_retained_cup"] == 100
     assert profile["total_earned_cup"] == 100
     assert len(bot._store_read()["reseller_commission_ledger"]) == 1
+
+
+def _make_verified_reseller_order(reseller_id, buyer_id, request_id, monkeypatch, tmp_path,
+                                  *, mark_delivered=True):
+    order = bot.store_create_reseller_premium_order(
+        reseller_id, buyer_id, "premium-30", "Transfermóvil", request_id,
+    )
+    assert "_error" not in order
+    bot.store_update_order(order["id"], status="receipt_received")
+    bot.store_update_order(order["id"], owner_payment_verified=True,
+                           owner_payment_verified_cup=order["owner_amount_due_cup"])
+    if mark_delivered:
+        return bot.store_update_order(order["id"], status="delivered")
+    return bot.store_order(order["id"])
+
+
+def test_reseller_receipts_are_isolated_and_hiding_preserves_order_payment_and_commission(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    owner_id, seller_a, seller_b, buyer_a, buyer_b = 9900, 7001, 7002, 8001, 8002
+    monkeypatch.setattr(bot, "is_owner", lambda user_id: int(user_id) == owner_id)
+    users = {str(user_id): {"full_name": f"Usuario {user_id}"}
+             for user_id in (seller_a, seller_b, buyer_a, buyer_b)}
+    bot._save_json(bot.USERS_DATA_FILE, {"users": users})
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {
+        str(seller_a): {"user_id": seller_a, "status": "approved", "commission_percent": 20},
+        str(seller_b): {"user_id": seller_b, "status": "approved", "commission_percent": 20},
+    }})
+    first = _make_verified_reseller_order(seller_a, buyer_a, "a" * 32, monkeypatch, tmp_path)
+    second = _make_verified_reseller_order(seller_b, buyer_b, "b" * 32, monkeypatch, tmp_path)
+    bot.set_user_plan(buyer_a, "premium", 30)
+    bot.set_user_plan(buyer_b, "premium", 30)
+    code_a = bot.issue_app_premium_activation_code(buyer_a)
+    code_b = bot.issue_app_premium_activation_code(buyer_b)
+    bot.store_update_order(first["id"], activation_code_ciphertext=bot._encrypt_store_activation_code(code_a))
+    bot.store_update_order(second["id"], activation_code_ciphertext=bot._encrypt_store_activation_code(code_b))
+    assert code_a not in open(bot.STORE_DATA_FILE, encoding="utf-8").read()
+
+    seller_receipts = bot.store_reseller_activation_receipts(seller_a)
+    owner_receipts = bot.store_reseller_activation_receipts(owner_id)
+    assert seller_receipts["role"] == "reseller"
+    assert [row["order_id"] for row in seller_receipts["receipts"]] == [first["id"]]
+    assert seller_receipts["receipts"][0]["activation_code"] == code_a
+    assert {row["order_id"] for row in owner_receipts["receipts"]} == {first["id"], second["id"]}
+
+    before = bot.store_order(first["id"])
+    ledger_before = bot._store_read()["reseller_commission_ledger"]
+    assert bot.store_hide_reseller_activation_receipt(seller_a, first["id"]) is True
+    assert bot.store_reseller_activation_receipts(seller_a)["receipts"] == []
+    assert [row["order_id"] for row in bot.store_reseller_activation_receipts(owner_id)["receipts"]] == [second["id"], first["id"]]
+    after = bot.store_order(first["id"])
+    assert after["status"] == before["status"] == "delivered"
+    assert after["owner_payment_verified_cup"] == before["owner_payment_verified_cup"] == 400
+    assert after["reseller_commission_cup"] == before["reseller_commission_cup"] == 100
+    assert bot._store_read()["reseller_commission_ledger"] == ledger_before
+    assert bot.store_hide_reseller_activation_receipt(seller_b, first["id"]) is False
+
+
+def test_owner_can_reissue_missing_old_receipt_but_reseller_cannot(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    owner_id, reseller_id, buyer_id = 9900, 7001, 8001
+    monkeypatch.setattr(bot, "is_owner", lambda user_id: int(user_id) == owner_id)
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {
+        str(reseller_id): {"full_name": "Vendedor"}, str(buyer_id): {"full_name": "Comprador"},
+    }})
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
+        "user_id": reseller_id, "status": "approved", "commission_percent": 20,
+    }}})
+    order = _make_verified_reseller_order(reseller_id, buyer_id, "c" * 32, monkeypatch, tmp_path)
+    bot.set_user_plan(buyer_id, "premium", 30)
+    assert bot.store_reseller_activation_receipts(owner_id)["receipts"][0]["can_reissue"] is True
+    assert bot.store_reissue_reseller_activation_receipt(reseller_id, order["id"]) == {"_error": "forbidden"}
+
+    result = bot.store_reissue_reseller_activation_receipt(owner_id, order["id"])
+    new_code = result.get("activation_code", "")
+
+    assert result["order_id"] == order["id"]
+    assert bot.STORE_ACTIVATION_CODE_RE.fullmatch(new_code)
+    stored_order = bot.store_order(order["id"])
+    assert "activation_code" not in stored_order
+    assert "activation_code_ciphertext" in stored_order
+    assert new_code not in open(bot.STORE_DATA_FILE, encoding="utf-8").read()
+    assert bot.store_order(order["id"])["status"] == "delivered"
+    seller_receipt = bot.store_reseller_activation_receipts(reseller_id)["receipts"][0]
+    assert seller_receipt["activation_code"] == new_code
+    assert seller_receipt["can_reissue"] is False
+    assert new_code not in bot.store_order_notice_text(stored_order)
+    assert new_code in bot.store_order_notice_text(stored_order, include_activation_code=True)
+
+
+def test_reissue_storage_failure_preserves_previously_active_activation_token(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    owner_id, reseller_id, buyer_id = 9900, 7001, 8001
+    monkeypatch.setattr(bot, "is_owner", lambda user_id: int(user_id) == owner_id)
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {str(buyer_id): {"full_name": "Comprador"}}})
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
+        "user_id": reseller_id, "status": "approved", "commission_percent": 20,
+    }}})
+    order = _make_verified_reseller_order(reseller_id, buyer_id, "f" * 32, monkeypatch, tmp_path)
+    bot.set_user_plan(buyer_id, "premium", 30)
+    old_code = bot.issue_app_premium_activation_code(buyer_id)
+
+    def fail_store_write(_data):
+        raise OSError("simulated storage failure")
+
+    monkeypatch.setattr(bot, "_store_write", fail_store_write)
+    result = bot.store_reissue_reseller_activation_receipt(owner_id, order["id"])
+
+    assert result == {"_error": "receipt_storage_unavailable"}
+    assert bot.sync_api.premium_activation_token_matches(buyer_id, old_code) is True
+    persisted_order = bot.store_order(order["id"])
+    assert "activation_code_pending_ciphertext" not in persisted_order
+    assert "activation_code_ciphertext" not in persisted_order
+    assert persisted_order["status"] == "delivered"
+
+
+def test_reseller_premium_delivery_persists_code_and_does_not_deliver_without_one(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    owner_id, reseller_id, buyer_id = 9900, 7001, 8001
+    monkeypatch.setattr(bot, "is_owner", lambda user_id: int(user_id) == owner_id)
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {str(buyer_id): {"full_name": "Comprador"}}})
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
+        "user_id": reseller_id, "status": "approved", "commission_percent": 20,
+    }}})
+    first = _make_verified_reseller_order(
+        reseller_id, buyer_id, "d" * 32, monkeypatch, tmp_path, mark_delivered=False,
+    )
+    monkeypatch.setattr(bot, "record_admin_audit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bot, "main_keyboard", lambda _user_id: None)
+    monkeypatch.setattr(bot, "notify_store_admins", AsyncMock())
+    mock_bot = SimpleNamespace(send_message=AsyncMock())
+
+    success, _message = asyncio.run(bot.deliver_store_order(mock_bot, first, actor_id=owner_id))
+
+    assert success is True
+    delivered = bot.store_order(first["id"])
+    assert delivered["status"] == "delivered"
+    code = bot.store_reseller_activation_receipts(reseller_id)["receipts"][0]["activation_code"]
+    assert bot.STORE_ACTIVATION_CODE_RE.fullmatch(code)
+    assert code not in open(bot.STORE_DATA_FILE, encoding="utf-8").read()
+    assert code in mock_bot.send_message.await_args.kwargs["text"]
+
+    second = _make_verified_reseller_order(
+        reseller_id, buyer_id + 1, "e" * 32, monkeypatch, tmp_path, mark_delivered=False,
+    )
+    monkeypatch.setattr(bot.sync_api, "prepare_premium_activation_token",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("token_unavailable")))
+    failure_bot = SimpleNamespace(send_message=AsyncMock())
+    failed, _message = asyncio.run(bot.deliver_store_order(failure_bot, second, actor_id=owner_id))
+
+    assert failed is False
+    failed_order = bot.store_order(second["id"])
+    assert failed_order["status"] == "delivery_failed"
+    assert "activation_code" not in failed_order
 
 
 def test_reseller_premium_order_accepts_unregistered_numeric_id_but_not_username_or_self_sale(monkeypatch, tmp_path):

@@ -361,8 +361,25 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn("deliveriesBox = null", program)
         self.assertIn("resellerOrderFailureMessage(e)", program)
         self.assertIn("buyer_has_open_order", program)
+        self.assertIn('"Bandeja de recibos Premium"', program)
+        self.assertIn('"/api/app/reseller/receipts"', program)
+        self.assertIn('"/api/app/reseller/receipts/hide"', program)
+        self.assertIn('"/api/app/reseller/receipts/reissue"', program)
+        self.assertIn('"Copiar código"', program)
+        self.assertIn('"Compartir"', program)
+        self.assertIn('"Ocultar de mi bandeja"', program)
+        self.assertIn("quedará invalidado", program)
         self.assertNotIn("comision", program.lower())
         self.assertNotIn("balance_cup", program)
+
+    def test_admin_premium_code_reissue_is_owner_only(self):
+        source = (Path(__file__).resolve().parents[1] / "bot.py").read_text()
+        reissue = source.split('if query.data.startswith("admin:premium_reissue:"):', 1)[1].split(
+            'if query.data.startswith("admin:plan:"):', 1
+        )[0]
+        self.assertIn("if not is_owner(user.id):", reissue)
+        self.assertIn("Solo el propietario puede reemitir códigos Premium.", reissue)
+        self.assertIn('and is_owner(message.from_user.id)', source)
 
     def test_android_data_packages_live_in_compact_store_grid_not_drawer(self):
         source = (Path(__file__).resolve().parents[1]

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import hashlib
+import hmac
 import html
 import ipaddress
 import json
@@ -29,6 +31,7 @@ from urllib.parse import quote, quote_plus, unquote, urljoin, urlsplit
 import aiohttp
 from aiohttp.abc import AbstractResolver
 from dotenv import load_dotenv
+from cryptography.fernet import Fernet, InvalidToken
 from telegram import (
     BotCommand,
     BotCommandScopeChat,
@@ -1908,6 +1911,288 @@ def _is_retained_reseller_premium_order(order: dict | None) -> bool:
     return isinstance(item, dict) and item.get("kind") == "premium" and reseller_id > 0
 
 
+STORE_ACTIVATION_CODE_RE = re.compile(r"T4S3-[A-F0-9]{24}")
+
+
+def _activation_receipt_cipher() -> Fernet:
+    secret = (os.getenv("STORE_ACTIVATION_RECEIPT_KEY", "").strip()
+              or os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+              or TELEGRAM_BOT_TOKEN.strip())
+    if not secret:
+        raise RuntimeError("activation_receipt_key_unavailable")
+    key = hmac.new(secret.encode("utf-8"), b"tod4s3:activation-receipt:v1", hashlib.sha256).digest()
+    return Fernet(base64.urlsafe_b64encode(key))
+
+
+def _encrypt_store_activation_code(code: str) -> str:
+    if not isinstance(code, str) or not STORE_ACTIVATION_CODE_RE.fullmatch(code):
+        raise ValueError("invalid_activation_code")
+    return _activation_receipt_cipher().encrypt(code.encode("ascii")).decode("ascii")
+
+
+def _decrypt_store_activation_code(ciphertext: str) -> str:
+    if not isinstance(ciphertext, str) or not ciphertext:
+        return ""
+    try:
+        code = _activation_receipt_cipher().decrypt(ciphertext.encode("ascii")).decode("ascii")
+    except (InvalidToken, RuntimeError, UnicodeEncodeError, UnicodeDecodeError, ValueError):
+        return ""
+    return code if STORE_ACTIVATION_CODE_RE.fullmatch(code) else ""
+
+
+def _order_active_activation_code(order: dict) -> tuple[str, str]:
+    try:
+        buyer_id = int(order.get("user_id", 0) or 0)
+    except (TypeError, ValueError):
+        return "", ""
+    if buyer_id <= 0:
+        return "", ""
+    for field in ("activation_code_pending_ciphertext", "activation_code_ciphertext"):
+        code = _decrypt_store_activation_code(order.get(field, ""))
+        if code and sync_api.premium_activation_token_matches(buyer_id, code):
+            return code, field
+    legacy = str(order.get("activation_code") or "")
+    if (STORE_ACTIVATION_CODE_RE.fullmatch(legacy)
+            and sync_api.premium_activation_token_matches(buyer_id, legacy)):
+        return legacy, "activation_code"
+    return "", ""
+
+
+def _promote_order_activation_code(order: dict, code: str, source: str) -> bool:
+    if source == "activation_code_pending_ciphertext":
+        order["activation_code_ciphertext"] = str(order.get(source) or "")
+        order.pop(source, None)
+        issued_at = order.pop("activation_code_pending_issued_at", None)
+        if issued_at:
+            order["activation_code_issued_at"] = issued_at
+        return True
+    if source == "activation_code":
+        order["activation_code_ciphertext"] = _encrypt_store_activation_code(code)
+        order.pop("activation_code", None)
+        return True
+    return False
+
+
+def store_reseller_activation_receipts(viewer_id: int) -> dict:
+    """List reseller Premium receipts only for the owner or the seller of each order."""
+    try:
+        viewer_id = int(viewer_id)
+    except (TypeError, ValueError):
+        return {"role": "denied", "receipts": []}
+    owner = is_owner(viewer_id)
+    with _STORE_LOCK:
+        data = _store_read()
+        profiles = data.get("reseller_profiles", {})
+        profile = profiles.get(str(viewer_id)) if isinstance(profiles, dict) else None
+        if not owner and not (isinstance(profile, dict)
+                              and profile.get("status") in {"approved", "suspended"}):
+            return {"role": "denied", "receipts": []}
+        receipts = []
+        storage_changed = False
+        orders = data.get("orders", [])
+        for order in orders if isinstance(orders, list) else []:
+            if (not isinstance(order, dict) or order.get("payment_source") != "reseller_portal"
+                    or not _is_retained_reseller_premium_order(order)
+                    or order.get("status") not in {"delivered", "delivery_failed"}
+                    or order.get("owner_payment_verified") is not True):
+                continue
+            try:
+                due = int(order.get("owner_amount_due_cup", 0) or 0)
+                verified = int(order.get("owner_payment_verified_cup", 0) or 0)
+                seller_id = int(order.get("reseller_user_id", 0) or 0)
+                buyer_id = int(order.get("user_id", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if due <= 0 or verified != due or buyer_id <= 0 or (not owner and seller_id != viewer_id):
+                continue
+            hidden_by = order.get("activation_receipt_hidden_by", [])
+            hidden_ids = set()
+            if isinstance(hidden_by, list):
+                for hidden_id in hidden_by:
+                    try:
+                        hidden_ids.add(int(hidden_id))
+                    except (TypeError, ValueError):
+                        continue
+            if viewer_id in hidden_ids:
+                continue
+            code, source = _order_active_activation_code(order)
+            if code and _promote_order_activation_code(order, code, source):
+                storage_changed = True
+            item = order.get("item", {}) if isinstance(order.get("item"), dict) else {}
+            try:
+                days = max(0, int(item.get("days", 0) or 0))
+            except (TypeError, ValueError):
+                days = 0
+            receipts.append({
+                "order_id": str(order.get("id", ""))[:40],
+                "buyer_id": buyer_id,
+                "buyer_name": str(order.get("buyer_name") or "Usuario")[:80],
+                "buyer_username": str(order.get("username") or "")[:40],
+                "plan_title": str(item.get("title") or "Premium")[:80],
+                "days": days,
+                "status": str(order.get("status") or ""),
+                "created_at": str(order.get("created_at") or "")[:40],
+                "activation_code": code,
+                "can_reissue": bool(owner and not code),
+            })
+        if storage_changed:
+            _store_write(data)
+        receipts.sort(key=lambda row: row["created_at"], reverse=True)
+        return {"role": "owner" if owner else "reseller", "receipts": receipts[:100]}
+
+
+def store_hide_reseller_activation_receipt(viewer_id: int, order_id: str) -> bool:
+    """Hide one receipt from the caller's inbox without touching its order or ledger."""
+    try:
+        viewer_id = int(viewer_id)
+    except (TypeError, ValueError):
+        return False
+    owner = is_owner(viewer_id)
+    if viewer_id <= 0 or not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", str(order_id or "")):
+        return False
+    with _STORE_LOCK:
+        data = _store_read()
+        profiles = data.get("reseller_profiles", {})
+        profile = profiles.get(str(viewer_id)) if isinstance(profiles, dict) else None
+        if not owner and not (isinstance(profile, dict)
+                              and profile.get("status") in {"approved", "suspended"}):
+            return False
+        for order in data.get("orders", []):
+            if (not isinstance(order, dict) or str(order.get("id")) != str(order_id)
+                    or order.get("payment_source") != "reseller_portal"
+                    or not _is_retained_reseller_premium_order(order)
+                    or order.get("status") not in {"delivered", "delivery_failed"}
+                    or order.get("owner_payment_verified") is not True):
+                continue
+            try:
+                seller_id = int(order.get("reseller_user_id", 0) or 0)
+                due = int(order.get("owner_amount_due_cup", 0) or 0)
+                verified = int(order.get("owner_payment_verified_cup", 0) or 0)
+            except (TypeError, ValueError):
+                return False
+            if due <= 0 or verified != due or (not owner and seller_id != viewer_id):
+                return False
+            hidden = order.get("activation_receipt_hidden_by", [])
+            hidden_ids = set()
+            if isinstance(hidden, list):
+                for value in hidden:
+                    try:
+                        hidden_ids.add(int(value))
+                    except (TypeError, ValueError):
+                        continue
+            hidden_ids.add(viewer_id)
+            order["activation_receipt_hidden_by"] = sorted(hidden_ids)
+            try:
+                _store_write(data)
+            except OSError:
+                return False
+            return True
+    return False
+
+
+def _store_issue_activation_code(order_id: str, buyer_id: int, *, force_reissue: bool = False,
+                                 reissued_by: int | None = None) -> str | dict:
+    """Persist an encrypted candidate before activating its hash in sync_api."""
+    with _STORE_LOCK:
+        data = _store_read()
+        order = next((row for row in data.get("orders", [])
+                      if isinstance(row, dict) and str(row.get("id")) == str(order_id)), None)
+        if not isinstance(order, dict) or int(order.get("user_id", 0) or 0) != int(buyer_id):
+            return {"_error": "order_not_found"}
+        current_code, source = _order_active_activation_code(order)
+        if current_code and force_reissue:
+            return {"_error": "receipt_code_already_available"}
+        if current_code and not force_reissue:
+            if source in {"activation_code_pending_ciphertext", "activation_code"}:
+                _promote_order_activation_code(order, current_code, source)
+                try:
+                    _store_write(data)
+                except OSError:
+                    if source == "activation_code":
+                        return {"_error": "receipt_storage_unavailable"}
+                    # The persisted pending ciphertext remains recoverable.
+            return current_code
+        try:
+            code, expires_at = prepare_app_premium_activation_code(buyer_id)
+            if not code:
+                return {"_error": "premium_not_active"}
+            ciphertext = _encrypt_store_activation_code(code)
+        except Exception:
+            return {"_error": "activation_receipt_encryption_unavailable"}
+        now = datetime.now(timezone.utc).isoformat()
+        order["activation_code_pending_ciphertext"] = ciphertext
+        order["activation_code_pending_issued_at"] = now
+        order["updated_at"] = now
+        if force_reissue:
+            reseller_id = str(order.get("reseller_user_id", ""))
+            hidden = order.get("activation_receipt_hidden_by", [])
+            order["activation_receipt_hidden_by"] = [
+                value for value in hidden
+                if str(value) not in {str(reissued_by), reseller_id}
+            ] if isinstance(hidden, list) else []
+        try:
+            _store_write(data)
+        except OSError:
+            # The currently active token has not changed before this safe write.
+            return {"_error": "receipt_storage_unavailable"}
+        try:
+            sync_api.activate_prepared_premium_activation_token(buyer_id, code, expires_at)
+        except Exception:
+            log.exception("No se pudo activar el código preparado del pedido %s", order_id)
+            return {"_error": "activation_token_unavailable"}
+        order["activation_code_ciphertext"] = ciphertext
+        order.pop("activation_code_pending_ciphertext", None)
+        order.pop("activation_code_pending_issued_at", None)
+        order["activation_code_issued_at"] = now
+        if force_reissue:
+            order["activation_code_reissued_at"] = now
+        try:
+            _store_write(data)
+        except OSError:
+            # The persisted pending ciphertext is now the active token and the
+            # receipt reader will recover it by verifying sync_api's stored hash.
+            log.error("El código %s quedó activo y recuperable desde el recibo pendiente", order_id)
+        return code
+
+
+def store_reissue_reseller_activation_receipt(viewer_id: int, order_id: str) -> dict:
+    """Reissue a missing Premium receipt for the owner without losing the previous token on write failure."""
+    try:
+        viewer_id = int(viewer_id)
+    except (TypeError, ValueError):
+        return {"_error": "forbidden"}
+    if not is_owner(viewer_id):
+        return {"_error": "forbidden"}
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", str(order_id or "")):
+        return {"_error": "order_not_found"}
+    with _STORE_LOCK:
+        data = _store_read()
+        for order in data.get("orders", []):
+            if (not isinstance(order, dict) or str(order.get("id")) != str(order_id)
+                    or order.get("payment_source") != "reseller_portal"
+                    or not _is_retained_reseller_premium_order(order)
+                    or order.get("status") not in {"delivered", "delivery_failed"}
+                    or order.get("owner_payment_verified") is not True):
+                continue
+            try:
+                due = int(order.get("owner_amount_due_cup", 0) or 0)
+                verified = int(order.get("owner_payment_verified_cup", 0) or 0)
+                buyer_id = int(order.get("user_id", 0) or 0)
+            except (TypeError, ValueError):
+                return {"_error": "order_not_eligible"}
+            if due <= 0 or verified != due or buyer_id <= 0:
+                return {"_error": "order_not_eligible"}
+            break
+        else:
+            return {"_error": "order_not_found"}
+    result = _store_issue_activation_code(
+        order_id, buyer_id, force_reissue=True, reissued_by=viewer_id,
+    )
+    if isinstance(result, dict):
+        return result
+    return {"order_id": str(order_id), "activation_code": result}
+
+
 def store_update_order(order_id: str, **fields) -> dict | None:
     with _STORE_LOCK:
         data = _store_read()
@@ -2267,17 +2552,30 @@ def get_user_plan(user_id: int) -> str:
 
 def issue_app_premium_activation_code(user_id: int) -> str | None:
     """Issue an APK claim code for active Premium users and permanent owners."""
+    expires_at = _app_premium_activation_expiry(user_id)
+    if expires_at is None:
+        return None
+    return sync_api.issue_premium_activation_token(user_id, expires_at)
+
+
+def _app_premium_activation_expiry(user_id: int) -> str | None:
     entry = get_user_plan_entry(user_id)
     plan = str(entry.get("plan", "free"))
     if plan == "premium":
-        expires_at = str(entry.get("expires_at", ""))
+        return str(entry.get("expires_at", ""))
     elif plan == "owner" and is_owner(user_id):
         # Creator access is perpetual; the claim endpoint must see the same
         # empty expiry as the owner profile returned to the APK.
-        expires_at = ""
-    else:
-        return None
-    return sync_api.issue_premium_activation_token(user_id, expires_at)
+        return ""
+    return None
+
+
+def prepare_app_premium_activation_code(user_id: int) -> tuple[str | None, str | None]:
+    """Prepare a code for encrypted receipt storage before activating it."""
+    expires_at = _app_premium_activation_expiry(user_id)
+    if expires_at is None:
+        return None, None
+    return sync_api.prepare_premium_activation_token(user_id, expires_at), expires_at
 
 
 def get_user_queue_limit(user_id: int) -> int:
@@ -4809,7 +5107,7 @@ def store_admin_ids() -> list[int]:
     return sorted(int(value) for value in ids if int(value) > 0)
 
 
-def store_order_notice_text(order: dict, title: str | None = None) -> str:
+def store_order_notice_text(order: dict, title: str | None = None, *, include_activation_code: bool = False) -> str:
     item = order.get("item", {}) if isinstance(order.get("item"), dict) else {}
     is_premium = item.get("kind") == "premium"
     if title is None:
@@ -4869,6 +5167,11 @@ def store_order_notice_text(order: dict, title: str | None = None) -> str:
         lines.append(f"Canje con referidos: {int(order['amount_referral'])}$")
     lines += [f"Estado: {html.escape(str(order.get('status', '')), quote=False)}",
               f"Fecha: {str(order.get('created_at', ''))[:19].replace('T', ' ')}"]
+    activation_code, _activation_code_source = _order_active_activation_code(order)
+    if (include_activation_code and order.get("payment_source") == "reseller_portal"
+            and STORE_ACTIVATION_CODE_RE.fullmatch(activation_code)):
+        lines += ["", f"Código de activación del comprador (ID {buyer_id}): {{mono:{activation_code}}}",
+                  "Válido únicamente para la cuenta Telegram del comprador."]
     return card(title, lines)
 
 
@@ -4894,7 +5197,11 @@ async def notify_store_admins(bot_obj, order: dict, *, receipt_message=None,
     delivered_ids = set()
     for admin_id in recipients:
         try:
-            await bot_obj.send_message(chat_id=admin_id, text=store_order_notice_text(order), reply_markup=markup)
+            await bot_obj.send_message(
+                chat_id=admin_id,
+                text=store_order_notice_text(order, include_activation_code=is_owner(int(admin_id))),
+                reply_markup=markup,
+            )
             delivered_ids.add(admin_id)
             if receipt_message is not None:
                 await bot_obj.copy_message(
@@ -4927,7 +5234,13 @@ async def deliver_store_order(bot_obj, order: dict, actor_id: int | None = None)
         elif item.get("kind") == "premium":
             days = int(item.get("days", 0))
             set_user_plan(user_id, "premium", days)
-            code = issue_app_premium_activation_code(user_id)
+            code, _activation_code_source = _order_active_activation_code(current)
+            if not code:
+                issued = _store_issue_activation_code(order_id, user_id)
+                if isinstance(issued, dict) or not STORE_ACTIVATION_CODE_RE.fullmatch(str(issued or "")):
+                    reason = issued.get("_error", "premium_activation_code_unavailable") if isinstance(issued, dict) else "premium_activation_code_unavailable"
+                    raise RuntimeError(reason)
+                code = issued
             record_admin_audit(
                 int(actor_id or parse_owner_id()), user_id, "premium", days,
                 price_cup=int(current.get("amount_cup", 0) or 0) or None,
@@ -4935,11 +5248,8 @@ async def deliver_store_order(bot_obj, order: dict, actor_id: int | None = None)
                 custom_name=str(current.get("buyer_name") or "")[:80],
             )
             lines = [f"Premium activo por {days} días.", "La activación ya quedó registrada."]
-            if code:
-                lines += ["", "Código de la APK:", f"{{mono:{code}}}",
-                          "En la aplicación abre Planes y ofertas y pulsa «Ya soy Premium»."]
-            else:
-                lines += ["", "El plan está activo. Contacta al administrador para recuperar el código de la APK."]
+            lines += ["", "Código de la APK:", f"{{mono:{code}}}",
+                      "En la aplicación abre Planes y ofertas y pulsa «Ya soy Premium»."]
             await bot_obj.send_message(chat_id=user_id, text=f"{card('👑 compra entregada', lines)}\n\n{BOT_FOOTER}",
                                        reply_markup=main_keyboard(user_id))
         else:
@@ -4947,8 +5257,9 @@ async def deliver_store_order(bot_obj, order: dict, actor_id: int | None = None)
         updated = store_update_order(order_id, status="delivered",
                                      delivered_at=datetime.now(timezone.utc).isoformat(),
                                      approved_by=actor_id)
-        if updated:
-            await notify_store_admins(bot_obj, updated, )
+        if not updated:
+            raise RuntimeError("order_delivery_state_storage_failed")
+        await notify_store_admins(bot_obj, updated)
         return True, "Pedido entregado correctamente."
     except Exception as exc:
         log.exception("No se pudo entregar pedido de tienda %s (%s)", order_id, type(exc).__name__)
@@ -10037,6 +10348,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         if query.data.startswith("admin:premium_reissue:"):
+            if not is_owner(user.id):
+                await query.answer("Solo el propietario puede reemitir códigos Premium.", show_alert=True)
+                return
             try:
                 target_id = int(query.data.rsplit(":", 1)[-1])
                 if target_id <= 0:
@@ -11578,7 +11892,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 }.get(activation_status, "Estado del token no disponible")
                 lines.append(f"📱 Código APK: {status_label}")
             markup_rows = []
-            if plan_key in {"premium", "owner"}:
+            if plan_key in {"premium", "owner"} and is_owner(message.from_user.id):
                 markup_rows.append([btn("🔐 reemitir código", callback_data=f"admin:premium_reissue:{target_id}")])
             markup_rows.append([btn("⬅️ panel admin", callback_data="admin:back")])
             await message.reply_text(
@@ -12374,6 +12688,9 @@ async def post_init(application: Application) -> None:
             user_id, application.bot_data.get("bot_username")
         ),
         reseller_status_checker=app_reseller_status,
+        reseller_receipts_lister=store_reseller_activation_receipts,
+        reseller_receipt_hider=store_hide_reseller_activation_receipt,
+        reseller_receipt_reissuer=store_reissue_reseller_activation_receipt,
         reseller_application_submitter=store_reseller_submit_application,
         reseller_application_notifier=notify_reseller_application,
         app_premium_order_creator=store_create_app_premium_cash_order,

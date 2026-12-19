@@ -3015,6 +3015,28 @@ public final class MainActivity extends ComponentActivity {
                 Color.argb(70, 255, 211, 107)));
         content.addView(linkLine, margin(0, 8, 0, 0));
 
+        LinearLayout receiptSection = new LinearLayout(this);
+        receiptSection.setOrientation(LinearLayout.VERTICAL);
+        receiptSection.setPadding(dp(14), dp(13), dp(14), dp(13));
+        receiptSection.setBackground(gradientRect(
+                new int[]{Color.rgb(37, 49, 67), Color.rgb(25, 34, 49)}, 18,
+                Color.argb(100, 83, 214, 183)));
+        receiptSection.setElevation(dp(2));
+        TextView receiptTitle = text("Bandeja de recibos Premium", 17, true);
+        receiptTitle.setTextColor(Color.WHITE);
+        receiptSection.addView(receiptTitle);
+        TextView receiptStatus = bodyText("Recibos de tus ventas o del propietario.");
+        receiptStatus.setTextSize(13);
+        receiptSection.addView(receiptStatus, margin(0, 4, 0, 2));
+        Button refreshReceipts = secondaryButton("Actualizar recibos");
+        receiptSection.addView(refreshReceipts, margin(0, 7, 0, 4));
+        LinearLayout receiptRows = new LinearLayout(this);
+        receiptRows.setOrientation(LinearLayout.VERTICAL);
+        receiptSection.addView(receiptRows);
+        content.addView(receiptSection, margin(0, 12, 0, 0));
+        refreshReceipts.setOnClickListener(v -> loadResellerActivationReceipts(
+                currentToken, page, receiptSection, receiptRows, receiptStatus, refreshReceipts));
+
         LinearLayout applicationForm = new LinearLayout(this);
         applicationForm.setOrientation(LinearLayout.VERTICAL);
         EditText applicantName = input("Nombre", android.text.InputType.TYPE_CLASS_TEXT
@@ -3163,6 +3185,149 @@ public final class MainActivity extends ComponentActivity {
                 });
             }
         }, "reseller-status").start();
+        loadResellerActivationReceipts(currentToken, page, receiptSection, receiptRows,
+                receiptStatus, refreshReceipts);
+    }
+
+    private void loadResellerActivationReceipts(String currentToken, View screenPage,
+                                                LinearLayout section, LinearLayout rows,
+                                                TextView status, Button refresh) {
+        refresh.setEnabled(false);
+        status.setText("Cargando recibos…");
+        new Thread(() -> {
+            try {
+                JSONObject result = request("GET", "/api/app/reseller/receipts", "", currentToken);
+                JSONArray receipts = result.optJSONArray("receipts");
+                String role = result.optString("role", "");
+                runOnUiThread(() -> {
+                    if (!currentToken.equals(token) || currentPage != screenPage) return;
+                    refresh.setEnabled(true);
+                    rows.removeAllViews();
+                    int count = receipts == null ? 0 : receipts.length();
+                    status.setText(count == 0 ? "No hay recibos visibles en esta bandeja."
+                            : ("owner".equals(role) ? "Recibos de todas las ventas aprobadas · "
+                            : "Recibos de tus ventas · ") + count);
+                    if (count == 0) {
+                        rows.addView(bodyText("Cuando una venta Premium quede activada, su recibo aparecerá aquí."),
+                                margin(0, 4, 0, 0));
+                        return;
+                    }
+                    for (int i = 0; i < count; i++) {
+                        JSONObject receipt = receipts.optJSONObject(i);
+                        if (receipt == null) continue;
+                        String orderId = receipt.optString("order_id", "");
+                        String buyerId = receipt.optString("buyer_id", "");
+                        String code = receipt.optString("activation_code", "");
+                        LinearLayout receiptCard = new LinearLayout(this);
+                        receiptCard.setOrientation(LinearLayout.VERTICAL);
+                        receiptCard.setPadding(dp(12), dp(11), dp(12), dp(11));
+                        receiptCard.setBackground(roundRect(Color.argb(35, 255, 255, 255), 14,
+                                Color.argb(70, 160, 180, 205)));
+                        TextView plan = text(receipt.optString("plan_title", "Premium") + " · "
+                                + receipt.optInt("days", 0) + " días", 15, true);
+                        plan.setTextColor(Color.rgb(255, 211, 107));
+                        receiptCard.addView(plan);
+                        receiptCard.addView(bodyText("Pedido " + orderId + " · Comprador ID " + buyerId
+                                + " · " + receipt.optString("buyer_name", "Usuario")), margin(0, 4, 0, 0));
+                        if (!code.isEmpty()) {
+                            TextView codeView = text(code, 16, true);
+                            codeView.setTextColor(Color.WHITE);
+                            codeView.setTextIsSelectable(true);
+                            codeView.setPadding(dp(10), dp(9), dp(10), dp(9));
+                            codeView.setBackground(roundRect(Color.argb(42, 83, 214, 183), 10,
+                                    Color.argb(95, 83, 214, 183)));
+                            receiptCard.addView(codeView, margin(0, 8, 0, 0));
+                            LinearLayout codeActions = new LinearLayout(this);
+                            codeActions.setOrientation(LinearLayout.HORIZONTAL);
+                            Button copy = secondaryButton("Copiar código");
+                            copy.setOnClickListener(v -> copyPaymentValue("Código Premium", code));
+                            Button share = secondaryButton("Compartir");
+                            share.setOnClickListener(v -> {
+                                String shareText = "Recibo Premium · Pedido " + orderId + "\n"
+                                        + "Comprador ID Telegram: " + buyerId + "\nCódigo de activación: " + code
+                                        + "\nEn Tod4S3 abre Planes y ofertas y pulsa «Ya soy Premium».";
+                                Intent intent = new Intent(Intent.ACTION_SEND);
+                                intent.setType("text/plain");
+                                intent.putExtra(Intent.EXTRA_SUBJECT, "Recibo Premium Tod4S3");
+                                intent.putExtra(Intent.EXTRA_TEXT, shareText);
+                                startActivity(Intent.createChooser(intent, "Compartir recibo"));
+                            });
+                            codeActions.addView(copy, new LinearLayout.LayoutParams(0, -2, 1f));
+                            codeActions.addView(share, new LinearLayout.LayoutParams(0, -2, 1f));
+                            receiptCard.addView(codeActions, margin(0, 7, 0, 0));
+                        } else if (receipt.optBoolean("can_reissue", false)) {
+                            receiptCard.addView(bodyText("Este pedido antiguo no guardó el código original."),
+                                    margin(0, 7, 0, 0));
+                            Button reissue = goldButton("Reemitir código");
+                            reissue.setOnClickListener(v -> new AlertDialog.Builder(this)
+                                    .setTitle("Reemitir código Premium")
+                                    .setMessage("Se generará un código nuevo. Si existía uno anterior, quedará invalidado y el comprador tendrá que introducir el nuevo código en su APK.")
+                                    .setNegativeButton("Cancelar", null)
+                                    .setPositiveButton("Reemitir código", (dialog, which) ->
+                                            reissueResellerActivationReceipt(currentToken, screenPage, orderId,
+                                                    section, rows, status, refresh))
+                                    .show());
+                            receiptCard.addView(reissue, margin(0, 8, 0, 0));
+                        } else {
+                            receiptCard.addView(bodyText("Código todavía no disponible. Contacta al propietario."),
+                                    margin(0, 7, 0, 0));
+                        }
+                        Button hide = secondaryButton("Ocultar de mi bandeja");
+                        hide.setOnClickListener(v -> hideResellerActivationReceipt(
+                                currentToken, screenPage, orderId, section, rows, status, refresh));
+                        receiptCard.addView(hide, margin(0, 7, 0, 0));
+                        rows.addView(receiptCard, margin(0, 8, 0, 0));
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!currentToken.equals(token) || currentPage != screenPage) return;
+                    refresh.setEnabled(true);
+                    status.setText("No se pudieron cargar los recibos. Comprueba tu acceso y conexión.");
+                    rows.removeAllViews();
+                    rows.addView(bodyText("Bandeja disponible para el propietario y revendedores autorizados."),
+                            margin(0, 4, 0, 0));
+                });
+            }
+        }, "reseller-receipts").start();
+    }
+
+    private void hideResellerActivationReceipt(String currentToken, View screenPage, String orderId,
+                                                LinearLayout section, LinearLayout rows,
+                                                TextView status, Button refresh) {
+        new Thread(() -> {
+            try {
+                JSONObject body = new JSONObject().put("order_id", orderId);
+                request("POST", "/api/app/reseller/receipts/hide", body.toString(), currentToken);
+                runOnUiThread(() -> {
+                    if (!currentToken.equals(token) || currentPage != screenPage) return;
+                    Toast.makeText(this, "Recibo ocultado solo de tu bandeja.", Toast.LENGTH_SHORT).show();
+                    loadResellerActivationReceipts(currentToken, screenPage, section, rows, status, refresh);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "No se pudo ocultar el recibo.", Toast.LENGTH_SHORT).show());
+            }
+        }, "hide-reseller-receipt").start();
+    }
+
+    private void reissueResellerActivationReceipt(String currentToken, View screenPage, String orderId,
+                                                   LinearLayout section, LinearLayout rows,
+                                                   TextView status, Button refresh) {
+        new Thread(() -> {
+            try {
+                JSONObject body = new JSONObject().put("order_id", orderId);
+                request("POST", "/api/app/reseller/receipts/reissue", body.toString(), currentToken);
+                runOnUiThread(() -> {
+                    if (!currentToken.equals(token) || currentPage != screenPage) return;
+                    Toast.makeText(this, "Nuevo código guardado en la bandeja. El anterior ya no sirve.",
+                            Toast.LENGTH_LONG).show();
+                    loadResellerActivationReceipts(currentToken, screenPage, section, rows, status, refresh);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "No se pudo reemitir el código. Verifica que Premium siga activo.",
+                        Toast.LENGTH_LONG).show());
+            }
+        }, "reissue-reseller-receipt").start();
     }
 
     private void submitResellerPremiumOrder(String currentToken, String planId, String planTitle, int planPrice,

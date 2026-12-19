@@ -38,6 +38,46 @@ def _authorized(path, method="GET", body=None):
     return Request(path, data=data, headers=headers, method=method)
 
 
+def test_reseller_receipts_endpoints_require_auth_and_return_scoped_fields(app_server, monkeypatch):
+    code = "T4S3-" + "A" * 24
+    monkeypatch.setattr(web_store, "_RESELLER_RECEIPTS_LISTER", lambda user_id: {
+        "role": "reseller" if user_id == 4242 else "denied",
+        "receipts": [{
+            "order_id": "receipt-001", "buyer_id": 8800, "buyer_name": "Comprador",
+            "plan_title": "Premium 5 días", "days": 5, "status": "delivered",
+            "activation_code": code, "can_reissue": True, "private_field": "no enviar",
+        }],
+    })
+    hidden = []
+    monkeypatch.setattr(web_store, "_RESELLER_RECEIPT_HIDER",
+                        lambda user_id, order_id: hidden.append((user_id, order_id)) or True)
+    reissued = []
+    monkeypatch.setattr(web_store, "_RESELLER_RECEIPT_REISSUER", lambda user_id, order_id: (
+        reissued.append((user_id, order_id)) or {"order_id": order_id, "activation_code": code}
+    ))
+
+    with urlopen(_authorized(f"{app_server}/api/app/reseller/receipts"), timeout=3) as response:
+        payload = json.loads(response.read())
+    assert payload["role"] == "reseller"
+    assert payload["receipts"][0]["activation_code"] == code
+    assert "private_field" not in json.dumps(payload)
+    assert payload["receipts"][0]["can_reissue"] is False
+
+    with urlopen(_authorized(f"{app_server}/api/app/reseller/receipts/hide", "POST",
+                             {"order_id": "receipt-001"}), timeout=3) as response:
+        assert json.loads(response.read())["hidden"] is True
+    assert hidden == [(4242, "receipt-001")]
+
+    with urlopen(_authorized(f"{app_server}/api/app/reseller/receipts/reissue", "POST",
+                             {"order_id": "receipt-001"}), timeout=3) as response:
+        payload = json.loads(response.read())
+    assert payload["activation_code"] == code
+    assert reissued == [(4242, "receipt-001")]
+
+    with pytest.raises(HTTPError):
+        urlopen(Request(f"{app_server}/api/app/reseller/receipts"), timeout=3)
+
+
 def test_mobile_catalog_only_returns_active_app_visible_product_metadata(app_server, monkeypatch):
     monkeypatch.setattr(
         web_store,

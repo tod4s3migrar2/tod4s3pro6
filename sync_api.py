@@ -327,8 +327,7 @@ def app_identity_for_token(token: str) -> dict[str, Any] | None:
         return {"user_id": user_id, "device_id": device_id}
 
 
-def issue_premium_activation_token(user_id: int, expires_at: str | None = None) -> str:
-    """Emite un código de un solo usuario y permite migrarlo al móvil actual."""
+def _validate_premium_activation_expiry(user_id: int, expires_at: str | None) -> tuple[int, str]:
     user_id = int(user_id)
     if user_id <= 0:
         raise ValueError("invalid_user_id")
@@ -340,7 +339,22 @@ def issue_premium_activation_token(user_id: int, expires_at: str | None = None) 
             expiry = expiry.replace(tzinfo=timezone.utc)
         if expiry <= datetime.now(timezone.utc):
             raise ValueError("activation_expired")
-    code = "T4S3-" + secrets.token_hex(12).upper()
+    return user_id, normalized_expiry
+
+
+def prepare_premium_activation_token(user_id: int, expires_at: str | None = None) -> str:
+    """Create a candidate code without changing the currently active claim token."""
+    _validate_premium_activation_expiry(user_id, expires_at)
+    return "T4S3-" + secrets.token_hex(12).upper()
+
+
+def activate_prepared_premium_activation_token(user_id: int, code: str,
+                                               expires_at: str | None = None) -> None:
+    """Atomically activate a previously prepared candidate after its receipt is persisted."""
+    user_id, normalized_expiry = _validate_premium_activation_expiry(user_id, expires_at)
+    code = str(code or "")
+    if not re.fullmatch(r"T4S3-[A-F0-9]{24}", code):
+        raise ValueError("invalid_activation_code")
     digest = hashlib.sha256(code.encode("ascii")).hexdigest()
     with _LOCK:
         state = _read()
@@ -359,6 +373,30 @@ def issue_premium_activation_token(user_id: int, expires_at: str | None = None) 
         }
         state["premium_activations"] = records
         _write(state)
+
+
+def premium_activation_token_matches(user_id: int, code: str) -> bool:
+    """Check whether a candidate's hash is the active claim token for this user."""
+    try:
+        user_id = int(user_id)
+        code = str(code or "")
+        if user_id <= 0 or not re.fullmatch(r"T4S3-[A-F0-9]{24}", code):
+            return False
+        digest = hashlib.sha256(code.encode("ascii")).hexdigest()
+        with _LOCK:
+            records = _read().get("premium_activations", {})
+            record = records.get(str(user_id)) if isinstance(records, dict) else None
+            return isinstance(record, dict) and secrets.compare_digest(
+                str(record.get("token_hash", "")), digest,
+            )
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return False
+
+
+def issue_premium_activation_token(user_id: int, expires_at: str | None = None) -> str:
+    """Emite un código de un solo usuario y permite migrarlo al móvil actual."""
+    code = prepare_premium_activation_token(user_id, expires_at)
+    activate_prepared_premium_activation_token(user_id, code, expires_at)
     return code
 
 
