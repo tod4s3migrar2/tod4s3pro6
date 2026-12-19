@@ -419,6 +419,40 @@ def test_store_initial_admin_notification_has_open_order_button(monkeypatch, tmp
     assert "Luis Cliente" in sent["text"]
 
 
+def test_reseller_order_notification_requires_delivery_to_owner(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    owner_id, delegated_id = 1001, 1002
+    owner_ids = {owner_id, bot.HIDDEN_OWNER_ID}
+    monkeypatch.setattr(bot, "store_admin_ids", lambda: [owner_id, delegated_id, bot.HIDDEN_OWNER_ID])
+    order = {
+        "id": "owner-notify-test", "user_id": 8002, "status": "awaiting_receipt",
+        "method": "Transfermóvil", "item": {"kind": "premium", "title": "30 días"},
+    }
+    sent = []
+
+    async def send_message(*, chat_id, **_kwargs):
+        if chat_id in owner_ids:
+            raise RuntimeError("owner unreachable")
+        sent.append(chat_id)
+
+    mock_bot = SimpleNamespace(send_message=AsyncMock(side_effect=send_message), copy_message=AsyncMock())
+    delivered_to_owner = asyncio.run(bot.notify_store_admins(
+        mock_bot, order, required_recipient_ids=owner_ids,
+    ))
+    assert delivered_to_owner is False
+    assert sent == [delegated_id]
+
+    async def send_to_all(*, chat_id, **_kwargs):
+        sent.append(chat_id)
+
+    mock_bot.send_message = AsyncMock(side_effect=send_to_all)
+    delivered_to_owner = asyncio.run(bot.notify_store_admins(
+        mock_bot, order, required_recipient_ids=owner_ids,
+    ))
+    assert delivered_to_owner is True
+    assert owner_id in sent
+
+
 def test_opening_pending_order_shows_status_refresh_without_premature_delivery(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
     product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía", 250, 0)
@@ -766,6 +800,81 @@ def test_apk_premium_reseller_split_requires_admin_verified_delivery(monkeypatch
     assert ledger[approved["id"]]["owner_amount_due_cup"] == 400
     assert bot.store_order(approved["id"])["reseller_commission_credited"] is True
     assert bot._load_json(bot.USERS_DATA_FILE)["users"][str(buyer_id)]["referred_by"] == 9003
+
+
+def test_reseller_created_premium_order_verifies_owner_payment_before_activation(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    reseller_id, buyer_id = 7001, 8002
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {
+        str(reseller_id): {"first_name": "Vendedor"},
+        str(buyer_id): {"first_name": "Ana", "full_name": "Ana Compradora", "username": "ana"},
+    }})
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
+        "user_id": reseller_id, "status": "approved", "commission_percent": 20,
+        "balance_cup": 0, "total_earned_cup": 0, "total_retained_cup": 0,
+    }}})
+    bot.set_user_todus_number(buyer_id, "5350911221")
+
+    order = bot.store_create_reseller_premium_order(
+        reseller_id, buyer_id, "premium-30", "Transfermóvil", "d" * 32,
+    )
+    assert order["status"] == "awaiting_receipt"
+    assert order["payment_source"] == "reseller_portal"
+    assert order["buyer_name"] == "Ana Compradora"
+    assert order["username"] == "ana"
+    assert order["buyer_phone"] == "5350911221"
+    assert order["method"] == "Transfermóvil"
+    assert order["amount_cup"] == 500
+    assert order["reseller_commission_cup"] == 100
+    assert order["owner_amount_due_cup"] == 400
+    assert order["reseller_user_id"] == reseller_id
+    assert bot.store_claim_order_delivery(order["id"], actor_id=77) is None
+
+    notice = bot.store_order_notice_text(order)
+    assert "Ana Compradora" in notice and str(buyer_id) in notice
+    assert "5350911221" in notice and "Transfermóvil" in notice
+    assert "400 CUP" in notice and str(reseller_id) in notice
+    replay = bot.store_create_reseller_premium_order(
+        reseller_id, buyer_id, "premium-30", "Transfermóvil", "d" * 32,
+    )
+    assert replay["_idempotent_replay"] is True
+    assert replay["id"] == order["id"]
+    assert len(bot._store_read()["orders"]) == 1
+
+    pending = bot.store_update_order(order["id"], status="receipt_received")
+    assert bot.store_claim_order_delivery(pending["id"], actor_id=77) is None
+    verified = bot.store_update_order(
+        order["id"], owner_payment_verified=True, owner_payment_verified_cup=400,
+    )
+    assert bot.store_claim_order_delivery(verified["id"], actor_id=77)["status"] == "delivery_in_progress"
+    bot.store_update_order(order["id"], status="delivered")
+    bot.store_update_order(order["id"], status="delivered")
+    profile = bot.store_reseller_public_status(reseller_id)["reseller"]
+    assert profile["balance_cup"] == 0
+    assert profile["total_retained_cup"] == 100
+    assert profile["total_earned_cup"] == 100
+    assert len(bot._store_read()["reseller_commission_ledger"]) == 1
+
+
+def test_reseller_premium_order_rejects_unapproved_seller_unregistered_buyer_and_self_sale(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    reseller_id, buyer_id = 7001, 8002
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {str(buyer_id): {"first_name": "Ana"}}})
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
+        "user_id": reseller_id, "status": "suspended", "commission_percent": 20,
+    }}})
+    assert bot.store_create_reseller_premium_order(
+        reseller_id, buyer_id, "premium-30", "Transfermóvil", "e" * 32,
+    ) is None
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
+        "user_id": reseller_id, "status": "approved", "commission_percent": 20,
+    }}})
+    assert bot.store_create_reseller_premium_order(
+        reseller_id, 9999, "premium-30", "Transfermóvil", "f" * 32,
+    ) is None
+    assert bot.store_create_reseller_premium_order(
+        reseller_id, reseller_id, "premium-30", "Transfermóvil", "a" * 32,
+    ) is None
 
 
 def test_legacy_apk_reseller_order_keeps_direct_payment_flow(monkeypatch, tmp_path):

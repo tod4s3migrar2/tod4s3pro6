@@ -314,6 +314,11 @@ def test_reseller_status_is_authenticated_and_returns_only_safe_fields(app_serve
         "reseller": {"status": "approved", "commission_percent": 20, "balance_cup": 0,
                      "total_earned_cup": 100, "total_retained_cup": 100,
                      "total_paid_cup": 0, "private": "secret"},
+        "premium_plans": [
+            {"id": "premium-30", "title": "30 días", "days": 30, "price_cup": 500,
+             "referral_price": 900, "private": "hidden"},
+            {"id": "bad-id", "title": "Oculto", "days": 30, "price_cup": 500},
+        ],
         "default_commission_percent": 7, "reseller_link": "https://evil.example/steal",
         "private_data": "secret",
     })
@@ -322,13 +327,64 @@ def test_reseller_status_is_authenticated_and_returns_only_safe_fields(app_serve
     assert payload["ok"] is True
     assert called == [4242]
     assert payload["application"] == {"id": "a" * 16, "name": "Ana", "status": "pending"}
-    assert payload["default_commission_percent"] == 7
-    assert payload["reseller"]["total_retained_cup"] == 100
-    assert "private" not in payload["reseller"]
+    assert payload["reseller"] == {"status": "approved"}
+    assert payload["premium_plans"] == [{
+        "id": "premium-30", "title": "30 días", "days": 30, "price_cup": 500,
+    }]
     assert payload["reseller_link"] == ""
+    assert "default_commission_percent" not in payload
+    assert "commission_percent" not in json.dumps(payload)
+    assert "balance_cup" not in json.dumps(payload)
     assert "private_data" not in payload
     with pytest.raises(HTTPError) as unauthenticated:
         urlopen(f"{app_server}/api/app/reseller/status", timeout=3)
+    assert unauthenticated.value.code == 401
+
+
+def test_reseller_premium_order_uses_authenticated_reseller_and_hides_commission(app_server, monkeypatch):
+    created, notified = [], []
+    order = {
+        "id": "reseller-order-1", "user_id": 7654321, "status": "awaiting_receipt",
+        "amount_cup": 500, "owner_amount_due_cup": 400,
+        "reseller_commission_cup": 100, "reseller_commission_percent": 20,
+    }
+
+    def create(reseller_id, buyer_id, plan_id, method, request_id):
+        created.append((reseller_id, buyer_id, plan_id, method, request_id))
+        return order
+
+    monkeypatch.setattr(web_store, "_STORE_RESELLER_PREMIUM_ORDER", create)
+    monkeypatch.setattr(web_store, "_STORE_RESELLER_PREMIUM_ORDER_NOTIFIER",
+                        lambda value: notified.append(value) or True)
+    with urlopen(_authorized(f"{app_server}/api/app/reseller/order", "POST", {
+        "reseller_id": 999999, "buyer_id": "7654321", "plan_id": "premium-30",
+        "method": "Transfermóvil", "request_id": "b" * 32,
+    }), timeout=3) as response:
+        payload = json.loads(response.read())
+        assert response.status == 201
+
+    assert payload == {
+        "ok": True, "order_id": "reseller-order-1", "status": "awaiting_receipt",
+        "amount_cup": 500, "owner_amount_due_cup": 400, "notified": True,
+    }
+    assert created == [(4242, 7654321, "premium-30", "Transfermóvil", "b" * 32)]
+    assert notified == [order]
+    assert "commission" not in json.dumps(payload).lower()
+    with pytest.raises(HTTPError) as invalid:
+        urlopen(_authorized(f"{app_server}/api/app/reseller/order", "POST", {
+            "buyer_id": "0", "plan_id": "premium-30", "method": "Otro",
+            "request_id": "b" * 32,
+        }), timeout=3)
+    assert invalid.value.code == 400
+    with pytest.raises(HTTPError) as malformed_method:
+        urlopen(_authorized(f"{app_server}/api/app/reseller/order", "POST", {
+            "buyer_id": "7654321", "plan_id": "premium-30", "method": [],
+            "request_id": "b" * 32,
+        }), timeout=3)
+    assert malformed_method.value.code == 400
+    assert len(created) == 1
+    with pytest.raises(HTTPError) as unauthenticated:
+        urlopen(Request(f"{app_server}/api/app/reseller/order", data=b"{}", method="POST"), timeout=3)
     assert unauthenticated.value.code == 401
 
 

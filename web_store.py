@@ -46,6 +46,8 @@ _STORE_BALANCE: Callable[[int], int] | None = None
 _STORE_CASH_ORDER: Callable[[int, str, str, str | None, str, bool], dict | None] | None = None
 _STORE_APP_PREMIUM_ORDER: Callable[[int, str, str, str | None, str, str], dict | None] | None = None
 _STORE_APP_PREMIUM_ORDER_NOTIFIER: Callable[[dict], bool] | None = None
+_STORE_RESELLER_PREMIUM_ORDER: Callable[[int, int, str, str, str], dict | None] | None = None
+_STORE_RESELLER_PREMIUM_ORDER_NOTIFIER: Callable[[dict], bool] | None = None
 _STORE_REDEEM: Callable[[int, str, str, str | None, str], tuple[bool, str, dict | None, int]] | None = None
 _STORE_CASH_ORDER_NOTIFIER: Callable[[dict], bool] | None = None
 _STORE_DELIVER_ORDER: Callable[[dict], bool] | None = None
@@ -115,11 +117,14 @@ def configure_store_runtime(
     reseller_application_notifier: Callable[[dict], bool] | None = None,
     app_premium_order_creator: Callable[[int, str, str, str | None, str, str], dict | None] | None = None,
     app_premium_order_notifier: Callable[[dict], bool] | None = None,
+    reseller_premium_order_creator: Callable[[int, int, str, str, str], dict | None] | None = None,
+    reseller_premium_order_notifier: Callable[[dict], bool] | None = None,
 ) -> None:
     """Attach store operations to the running bot loop after the HTTP server starts."""
     global _STORE_DELIVER_ORDER, _STORE_CASH_ORDER_NOTIFIER, _REFERRAL_LINK_CHECKER
     global _RESELLER_STATUS_CHECKER, _RESELLER_APPLICATION_SUBMITTER, _RESELLER_APPLICATION_NOTIFIER
     global _STORE_APP_PREMIUM_ORDER, _STORE_APP_PREMIUM_ORDER_NOTIFIER
+    global _STORE_RESELLER_PREMIUM_ORDER, _STORE_RESELLER_PREMIUM_ORDER_NOTIFIER
     _STORE_DELIVER_ORDER = deliver_order
     _STORE_CASH_ORDER_NOTIFIER = cash_order_notifier
     _REFERRAL_LINK_CHECKER = referral_link_checker
@@ -128,6 +133,8 @@ def configure_store_runtime(
     _RESELLER_APPLICATION_NOTIFIER = reseller_application_notifier
     _STORE_APP_PREMIUM_ORDER = app_premium_order_creator
     _STORE_APP_PREMIUM_ORDER_NOTIFIER = app_premium_order_notifier
+    _STORE_RESELLER_PREMIUM_ORDER = reseller_premium_order_creator
+    _STORE_RESELLER_PREMIUM_ORDER_NOTIFIER = reseller_premium_order_notifier
 
 
 class _AIClientStreamDisconnected(Exception):
@@ -1334,26 +1341,31 @@ class StoreHandler(SimpleHTTPRequestHandler):
                 safe_reseller = None
                 if reseller and reseller.get("status") in {"approved", "suspended"}:
                     safe_reseller = {"status": str(reseller.get("status"))}
-                    for key in ("commission_percent", "balance_cup", "total_earned_cup",
-                                "total_retained_cup", "total_paid_cup"):
-                        try:
-                            safe_reseller[key] = max(0, min(10_000_000_000, int(reseller.get(key, 0) or 0)))
-                        except (TypeError, ValueError):
-                            safe_reseller[key] = 0
-                    if reseller.get("approved_at"):
-                        safe_reseller["approved_at"] = str(reseller["approved_at"])[:40]
-                rate = result.get("default_commission_percent", 20)
-                try:
-                    rate = max(1, min(50, int(rate)))
-                except (TypeError, ValueError):
-                    rate = 20
                 link = str(result.get("reseller_link") or "")
                 if not re.fullmatch(r"https://t\.me/[A-Za-z0-9_]{5,32}\?start=rv_\d{1,20}", link):
                     link = ""
+                safe_plans = []
+                raw_plans = result.get("premium_plans", [])
+                for item in raw_plans[:40] if isinstance(raw_plans, list) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    plan_id = str(item.get("id") or "")
+                    if not re.fullmatch(r"(?:premium-[A-Za-z0-9_-]{1,40}|pm[a-f0-9]{12})", plan_id):
+                        continue
+                    try:
+                        price = int(item.get("price_cup", 0) or 0)
+                        days = int(item.get("days", 0) or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if price <= 0 or days <= 0:
+                        continue
+                    safe_plans.append({"id": plan_id,
+                                       "title": str(item.get("title") or "Premium")[:80],
+                                       "days": min(3650, days), "price_cup": min(10_000_000, price)})
                 self._json_response({"ok": True, "application": safe_application,
                                      "reseller": safe_reseller,
-                                     "default_commission_percent": rate,
-                                     "reseller_link": link})
+                                     "reseller_link": link,
+                                     "premium_plans": safe_plans})
             except Exception:
                 self._json_response({"ok": False, "error": "reseller_unavailable"}, 503)
             return
@@ -1683,7 +1695,7 @@ class StoreHandler(SimpleHTTPRequestHandler):
             "/api/app/tasks/cancel", "/api/app/cloud/clear",
             "/api/app/premium/claim", "/api/app/support", "/api/app/ai/chat", "/api/app/ai/chat/stream",
             "/api/app/store/order", "/api/app/store/redeem", "/api/app/premium/order",
-            "/api/app/reseller/apply",
+            "/api/app/reseller/apply", "/api/app/reseller/order",
             "/api/app/nikudaria/agent",
             "/api/app/update-decline", "/api/app/device-status", "/api/app/compress",
             "/api/app/announcements/respond", "/api/app/announcements/dismiss",
@@ -1826,6 +1838,49 @@ class StoreHandler(SimpleHTTPRequestHandler):
             return
         token = self.headers.get("Authorization", "")
         token = token[7:].strip() if token.lower().startswith("bearer ") else ""
+        if parsed.path == "/api/app/reseller/order":
+            identity, error, status = _authorize_app_token(token)
+            if error:
+                self._json_response(error, status)
+                return
+            if _STORE_RESELLER_PREMIUM_ORDER is None or _STORE_RESELLER_PREMIUM_ORDER_NOTIFIER is None:
+                self._json_response({"ok": False, "error": "reseller_order_unavailable"}, 503)
+                return
+            plan_id, buyer_id, method, request_id = (
+                body.get("plan_id"), body.get("buyer_id"), body.get("method"), body.get("request_id"),
+            )
+            valid_plan_id = isinstance(plan_id, str) and re.fullmatch(
+                r"(?:premium-[A-Za-z0-9_-]{1,40}|pm[a-f0-9]{12})", plan_id,
+            )
+            valid_buyer_id = isinstance(buyer_id, str) and re.fullmatch(r"[1-9]\d{0,19}", buyer_id)
+            if (not valid_plan_id or not valid_buyer_id
+                    or not isinstance(method, str) or method not in {"Transfermóvil", "Saldo móvil"}
+                    or not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id)):
+                self._json_response({"ok": False, "error": "invalid_reseller_order"}, 400)
+                return
+            try:
+                order = _STORE_RESELLER_PREMIUM_ORDER(
+                    int(identity["user_id"]), int(buyer_id), plan_id, method, request_id,
+                )
+            except Exception:
+                order = None
+            if not isinstance(order, dict):
+                self._json_response({"ok": False, "error": "reseller_order_unavailable"}, 409)
+                return
+            notified = False
+            if not order.get("_idempotent_replay"):
+                try:
+                    notified = bool(_STORE_RESELLER_PREMIUM_ORDER_NOTIFIER(order))
+                except Exception:
+                    notified = False
+            self._json_response({
+                "ok": True, "order_id": str(order.get("id", "")),
+                "status": str(order.get("status", "awaiting_receipt")),
+                "amount_cup": max(0, int(order.get("amount_cup", 0) or 0)),
+                "owner_amount_due_cup": max(0, int(order.get("owner_amount_due_cup", 0) or 0)),
+                "notified": notified,
+            }, 200 if order.get("_idempotent_replay") else 201)
+            return
         if parsed.path == "/api/app/reseller/apply":
             identity, error, status = _authorize_app_token(token)
             if error:

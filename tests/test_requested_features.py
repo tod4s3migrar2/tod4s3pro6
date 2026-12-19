@@ -349,11 +349,13 @@ class RequestedFeatureTests(unittest.TestCase):
         drawer = source.split("private void showNavigationDrawer", 1)[1].split("private void addDrawerRow", 1)[0]
         program = source.split("private void showResellerProgram", 1)[1].split("private void renderStoreCatalog", 1)[0]
         self.assertIn('"Programa de revendedores"', drawer)
-        self.assertIn('"Solicitar acceso y consultar comisiones"', drawer)
+        self.assertIn('"Solicitar acceso y vender planes Premium"', drawer)
+        self.assertNotIn("comision", drawer.lower())
         self.assertIn('"/api/app/reseller/status"', program)
         self.assertIn('"/api/app/reseller/apply"', program)
-        self.assertIn('"Enlace personal:', program)
-        self.assertIn("Las comisiones son independientes de referidos y puntos.", program)
+        self.assertIn('"Tu enlace de revendedor:', program)
+        self.assertNotIn("comision", program.lower())
+        self.assertNotIn("balance_cup", program)
 
     def test_android_data_packages_live_in_compact_store_grid_not_drawer(self):
         source = (Path(__file__).resolve().parents[1]
