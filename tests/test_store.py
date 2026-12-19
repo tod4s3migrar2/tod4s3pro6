@@ -807,7 +807,7 @@ def test_reseller_created_premium_order_verifies_owner_payment_before_activation
     reseller_id, buyer_id = 7001, 8002
     bot._save_json(bot.USERS_DATA_FILE, {"users": {
         str(reseller_id): {"first_name": "Vendedor"},
-        str(buyer_id): {"first_name": "Ana", "full_name": "Ana Compradora", "username": "ana"},
+        str(buyer_id): {"first_name": "Ana", "full_name": "Ana Compradora", "username": "ana_compra"},
     }})
     bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
         "user_id": reseller_id, "status": "approved", "commission_percent": 20,
@@ -821,7 +821,7 @@ def test_reseller_created_premium_order_verifies_owner_payment_before_activation
     assert order["status"] == "awaiting_receipt"
     assert order["payment_source"] == "reseller_portal"
     assert order["buyer_name"] == "Ana Compradora"
-    assert order["username"] == "ana"
+    assert order["username"] == "ana_compra"
     assert order["buyer_phone"] == "5350911221"
     assert order["method"] == "Transfermóvil"
     assert order["amount_cup"] == 500
@@ -829,6 +829,13 @@ def test_reseller_created_premium_order_verifies_owner_payment_before_activation
     assert order["owner_amount_due_cup"] == 400
     assert order["reseller_user_id"] == reseller_id
     assert bot.store_claim_order_delivery(order["id"], actor_id=77) is None
+
+    username_retry = bot.store_create_reseller_premium_order(
+        reseller_id, "@Ana_Compra", "premium-30", "Transfermóvil", "9" * 32,
+    )
+    assert username_retry["_idempotent_replay"] is True
+    assert username_retry["id"] == order["id"]
+    assert len(bot._store_read()["orders"]) == 1
 
     notice = bot.store_order_notice_text(order)
     assert "Ana Compradora" in notice and str(buyer_id) in notice
@@ -859,22 +866,45 @@ def test_reseller_created_premium_order_verifies_owner_payment_before_activation
 def test_reseller_premium_order_rejects_unapproved_seller_unregistered_buyer_and_self_sale(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
     reseller_id, buyer_id = 7001, 8002
-    bot._save_json(bot.USERS_DATA_FILE, {"users": {str(buyer_id): {"first_name": "Ana"}}})
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {
+        str(reseller_id): {"first_name": "Vendedor"},
+        str(buyer_id): {"first_name": "Ana"},
+    }})
     bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
         "user_id": reseller_id, "status": "suspended", "commission_percent": 20,
     }}})
     assert bot.store_create_reseller_premium_order(
         reseller_id, buyer_id, "premium-30", "Transfermóvil", "e" * 32,
-    ) is None
+    ) == {"_error": "reseller_not_approved"}
     bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
         "user_id": reseller_id, "status": "approved", "commission_percent": 20,
     }}})
     assert bot.store_create_reseller_premium_order(
         reseller_id, 9999, "premium-30", "Transfermóvil", "f" * 32,
-    ) is None
+    ) == {"_error": "buyer_not_registered"}
     assert bot.store_create_reseller_premium_order(
         reseller_id, reseller_id, "premium-30", "Transfermóvil", "a" * 32,
-    ) is None
+    ) == {"_error": "buyer_is_reseller"}
+
+
+def test_reseller_premium_order_returns_specific_open_order_error(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    reseller_id, buyer_id = 7001, 8002
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {str(buyer_id): {"username": "ana_compra"}}})
+    bot._save_json(bot.STORE_DATA_FILE, {"reseller_profiles": {str(reseller_id): {
+        "user_id": reseller_id, "status": "approved", "commission_percent": 20,
+    }}})
+
+    first = bot.store_create_reseller_premium_order(
+        reseller_id, buyer_id, "premium-30", "Transfermóvil", "1" * 32,
+    )
+    blocked = bot.store_create_reseller_premium_order(
+        reseller_id, buyer_id, "premium-20", "Saldo móvil", "2" * 32,
+    )
+
+    assert first["status"] == "awaiting_receipt"
+    assert blocked == {"_error": "buyer_has_open_order"}
+    assert len(bot._store_read()["orders"]) == 1
 
 
 def test_legacy_apk_reseller_order_keeps_direct_payment_flow(monkeypatch, tmp_path):

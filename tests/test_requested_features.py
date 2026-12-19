@@ -354,6 +354,12 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn('"/api/app/reseller/status"', program)
         self.assertIn('"/api/app/reseller/apply"', program)
         self.assertIn('"Tu enlace de revendedor:', program)
+        self.assertIn('"ID o @usuario de Telegram"', program)
+        self.assertIn("viewingDashboard = false", program)
+        self.assertIn("dashboardItemsBox = null", program)
+        self.assertIn("deliveriesBox = null", program)
+        self.assertIn("resellerOrderFailureMessage(e)", program)
+        self.assertIn("buyer_has_open_order", program)
         self.assertNotIn("comision", program.lower())
         self.assertNotIn("balance_cup", program)
 

@@ -46,7 +46,7 @@ _STORE_BALANCE: Callable[[int], int] | None = None
 _STORE_CASH_ORDER: Callable[[int, str, str, str | None, str, bool], dict | None] | None = None
 _STORE_APP_PREMIUM_ORDER: Callable[[int, str, str, str | None, str, str], dict | None] | None = None
 _STORE_APP_PREMIUM_ORDER_NOTIFIER: Callable[[dict], bool] | None = None
-_STORE_RESELLER_PREMIUM_ORDER: Callable[[int, int, str, str, str], dict | None] | None = None
+_STORE_RESELLER_PREMIUM_ORDER: Callable[[int, int | str, str, str, str], dict | None] | None = None
 _STORE_RESELLER_PREMIUM_ORDER_NOTIFIER: Callable[[dict], bool] | None = None
 _STORE_REDEEM: Callable[[int, str, str, str | None, str], tuple[bool, str, dict | None, int]] | None = None
 _STORE_CASH_ORDER_NOTIFIER: Callable[[dict], bool] | None = None
@@ -1852,7 +1852,11 @@ class StoreHandler(SimpleHTTPRequestHandler):
             valid_plan_id = isinstance(plan_id, str) and re.fullmatch(
                 r"(?:premium-[A-Za-z0-9_-]{1,40}|pm[a-f0-9]{12})", plan_id,
             )
-            valid_buyer_id = isinstance(buyer_id, str) and re.fullmatch(r"[1-9]\d{0,19}", buyer_id)
+            valid_numeric_buyer = isinstance(buyer_id, str) and re.fullmatch(r"[1-9]\d{0,19}", buyer_id)
+            valid_username_buyer = isinstance(buyer_id, str) and re.fullmatch(
+                r"@?[A-Za-z][A-Za-z0-9_]{4,31}", buyer_id,
+            )
+            valid_buyer_id = valid_numeric_buyer or valid_username_buyer
             if (not valid_plan_id or not valid_buyer_id
                     or not isinstance(method, str) or method not in {"Transfermóvil", "Saldo móvil"}
                     or not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id)):
@@ -1860,10 +1864,29 @@ class StoreHandler(SimpleHTTPRequestHandler):
                 return
             try:
                 order = _STORE_RESELLER_PREMIUM_ORDER(
-                    int(identity["user_id"]), int(buyer_id), plan_id, method, request_id,
+                    int(identity["user_id"]),
+                    int(buyer_id) if valid_numeric_buyer else buyer_id,
+                    plan_id, method, request_id,
                 )
             except Exception:
                 order = None
+            if isinstance(order, dict) and isinstance(order.get("_error"), str):
+                reason = order["_error"]
+                error_status = {
+                    "invalid_buyer_identifier": 400,
+                    "buyer_is_reseller": 400,
+                    "buyer_not_registered": 409,
+                    "buyer_username_ambiguous": 409,
+                    "buyer_has_open_order": 409,
+                    "idempotency_conflict": 409,
+                    "reseller_not_approved": 403,
+                    "premium_plan_unavailable": 409,
+                    "invalid_reseller_commission": 409,
+                    "buyer_lookup_unavailable": 503,
+                    "order_storage_unavailable": 503,
+                }.get(reason, 409)
+                self._json_response({"ok": False, "error": reason}, error_status)
+                return
             if not isinstance(order, dict):
                 self._json_response({"ok": False, "error": "reseller_order_unavailable"}, 409)
                 return

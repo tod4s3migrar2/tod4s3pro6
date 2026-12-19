@@ -370,6 +370,22 @@ def test_reseller_premium_order_uses_authenticated_reseller_and_hides_commission
     assert created == [(4242, 7654321, "premium-30", "Transfermóvil", "b" * 32)]
     assert notified == [order]
     assert "commission" not in json.dumps(payload).lower()
+    with urlopen(_authorized(f"{app_server}/api/app/reseller/order", "POST", {
+        "buyer_id": "@ana_ventas", "plan_id": "premium-30",
+        "method": "Transfermóvil", "request_id": "c" * 32,
+    }), timeout=3) as response:
+        assert response.status == 201
+    assert created[-1] == (4242, "@ana_ventas", "premium-30", "Transfermóvil", "c" * 32)
+
+    monkeypatch.setattr(web_store, "_STORE_RESELLER_PREMIUM_ORDER",
+                        lambda *_args: {"_error": "buyer_has_open_order"})
+    with pytest.raises(HTTPError) as pending_order:
+        urlopen(_authorized(f"{app_server}/api/app/reseller/order", "POST", {
+            "buyer_id": "7654321", "plan_id": "premium-30",
+            "method": "Transfermóvil", "request_id": "d" * 32,
+        }), timeout=3)
+    assert pending_order.value.code == 409
+    assert json.loads(pending_order.value.read())["error"] == "buyer_has_open_order"
     with pytest.raises(HTTPError) as invalid:
         urlopen(_authorized(f"{app_server}/api/app/reseller/order", "POST", {
             "buyer_id": "0", "plan_id": "premium-30", "method": "Otro",
@@ -382,7 +398,7 @@ def test_reseller_premium_order_uses_authenticated_reseller_and_hides_commission
             "request_id": "b" * 32,
         }), timeout=3)
     assert malformed_method.value.code == 400
-    assert len(created) == 1
+    assert len(created) == 2
     with pytest.raises(HTTPError) as unauthenticated:
         urlopen(Request(f"{app_server}/api/app/reseller/order", data=b"{}", method="POST"), timeout=3)
     assert unauthenticated.value.code == 401

@@ -1740,27 +1740,68 @@ def store_create_app_premium_cash_order(user_id: int, plan_id: str, name: str,
     )
 
 
-def store_create_reseller_premium_order(reseller_id: int, buyer_id: int, plan_id: str,
+def store_resolve_registered_buyer_id(identifier: int | str) -> tuple[int | None, str | None]:
+    """Resolve a registered buyer by Telegram ID or the username stored by the bot."""
+    value = str(identifier or "").strip()
+    try:
+        with _USERS_DATA_LOCK:
+            users = _load_json(USERS_DATA_FILE).get("users", {})
+    except Exception:
+        return None, "buyer_lookup_unavailable"
+    if not isinstance(users, dict):
+        return None, "buyer_not_registered"
+    if re.fullmatch(r"[1-9]\d{0,19}", value):
+        entry = users.get(value)
+        return (int(value), None) if isinstance(entry, dict) else (None, "buyer_not_registered")
+
+    username = value[1:] if value.startswith("@") else value
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", username):
+        return None, "invalid_buyer_identifier"
+    matches: list[int] = []
+    for raw_user_id, entry in users.items():
+        if not isinstance(entry, dict):
+            continue
+        saved_username = str(entry.get("username") or "").strip().lstrip("@")
+        if saved_username.casefold() != username.casefold():
+            continue
+        try:
+            matched_id = int(raw_user_id)
+        except (TypeError, ValueError):
+            continue
+        if matched_id > 0:
+            matches.append(matched_id)
+    if len(matches) == 1:
+        return matches[0], None
+    if len(matches) > 1:
+        return None, "buyer_username_ambiguous"
+    return None, "buyer_not_registered"
+
+
+def store_create_reseller_premium_order(reseller_id: int, buyer_id: int | str, plan_id: str,
                                         method: str, request_id: str) -> dict | None:
     """Create a Premium sale requested by an approved reseller for a registered buyer."""
     try:
-        reseller_id, buyer_id = int(reseller_id), int(buyer_id)
+        reseller_id = int(reseller_id)
     except (TypeError, ValueError):
         return None
-    if (reseller_id <= 0 or buyer_id <= 0 or buyer_id == reseller_id
-            or not isinstance(method, str) or method not in {"Transfermóvil", "Saldo móvil"}
+    if (reseller_id <= 0 or not isinstance(method, str)
+            or method not in {"Transfermóvil", "Saldo móvil"}
             or not re.fullmatch(r"[a-f0-9]{32}", str(request_id or ""))):
+        return None
+    buyer_id, buyer_error = store_resolve_registered_buyer_id(buyer_id)
+    if buyer_error:
+        return {"_error": buyer_error}
+    if buyer_id is None:
+        return {"_error": "buyer_not_registered"}
+    if buyer_id == reseller_id:
+        return {"_error": "buyer_is_reseller"}
+    if not isinstance(method, str):
         return None
     item = next((entry for entry in store_premium_catalog()
                  if str(entry.get("id")) == str(plan_id)
                  and int(entry.get("price_cup", 0) or 0) > 0), None)
     if not item:
-        return None
-    with _USERS_DATA_LOCK:
-        users = _load_json(USERS_DATA_FILE).get("users", {})
-        buyer = users.get(str(buyer_id)) if isinstance(users, dict) else None
-        if not isinstance(buyer, dict):
-            return None
+        return {"_error": "premium_plan_unavailable"}
     buyer_name, buyer_username = store_registered_buyer_identity(buyer_id, "", "")
     gross = int(item["price_cup"])
     with _STORE_LOCK:
@@ -1768,7 +1809,7 @@ def store_create_reseller_premium_order(reseller_id: int, buyer_id: int, plan_id
         profiles = data.get("reseller_profiles", {})
         profile = profiles.get(str(reseller_id)) if isinstance(profiles, dict) else None
         if not isinstance(profile, dict) or profile.get("status") != "approved":
-            return None
+            return {"_error": "reseller_not_approved"}
         orders = data.get("orders", [])
         if not isinstance(orders, list):
             orders = []
@@ -1776,10 +1817,24 @@ def store_create_reseller_premium_order(reseller_id: int, buyer_id: int, plan_id
                        and int(row.get("reseller_user_id", 0) or 0) == reseller_id
                        and row.get("idempotency_key") == request_id), None)
         if replay:
+            if (int(replay.get("user_id", 0) or 0) != buyer_id
+                    or str(replay.get("item_id", "")) != str(item["id"])
+                    or str(replay.get("method", "")) != method):
+                return {"_error": "idempotency_conflict"}
             return {**replay, "_idempotent_replay": True}
-        if any(isinstance(row, dict) and int(row.get("user_id", 0) or 0) == buyer_id
-               and row.get("status") in STORE_OPEN_STATUSES for row in orders):
-            return None
+        pending = next((row for row in orders if isinstance(row, dict)
+                        and int(row.get("user_id", 0) or 0) == buyer_id
+                        and row.get("status") in STORE_OPEN_STATUSES), None)
+        if pending:
+            same_order = (
+                int(pending.get("reseller_user_id", 0) or 0) == reseller_id
+                and str(pending.get("payment_source", "")) == "reseller_portal"
+                and str(pending.get("item_id", "")) == str(item["id"])
+                and str(pending.get("method", "")) == method
+            )
+            if same_order:
+                return {**pending, "_idempotent_replay": True}
+            return {"_error": "buyer_has_open_order"}
         try:
             rate = max(1, min(50, int(profile.get(
                 "commission_percent", data.get("reseller_default_commission_percent",
@@ -1789,7 +1844,7 @@ def store_create_reseller_premium_order(reseller_id: int, buyer_id: int, plan_id
         commission = (gross * rate + 50) // 100
         owner_due = gross - commission
         if owner_due <= 0:
-            return None
+            return {"_error": "invalid_reseller_commission"}
         order_id = uuid.uuid4().hex[:12]
         order = {
             "id": order_id, "user_id": buyer_id,
@@ -1818,7 +1873,7 @@ def store_create_reseller_premium_order(reseller_id: int, buyer_id: int, plan_id
         try:
             _store_write(data)
         except OSError:
-            return None
+            return {"_error": "order_storage_unavailable"}
         return dict(order)
 
 

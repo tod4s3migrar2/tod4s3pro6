@@ -2979,19 +2979,40 @@ public final class MainActivity extends ComponentActivity {
 
     private void showResellerProgram(boolean animated) {
         if (token == null || token.isEmpty()) { showBotStep(true); return; }
+        // Do not leave dashboard references alive: showDashboard() may otherwise
+        // treat this reseller page as its existing dashboard on Back/navigation.
+        viewingDashboard = false;
+        dashboardItemsBox = null;
+        deliveriesBox = null;
+        viewingStorePage = false;
+        showingPlansPage = false;
         final String currentToken = token;
         LinearLayout page = createStepPage(0, "Programa de revendedores",
-                "Elige un plan, registra el ID de Telegram del comprador y envía la solicitud al administrador.");
+                "Gestiona tus ventas Premium y envía cada solicitud al administrador para su aprobación.");
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(16), dp(16), dp(16), dp(18));
-        content.setBackground(roundRect(Color.argb(220, 24, 29, 40), 20, Color.argb(70, 205, 216, 240)));
-        TextView statusLine = bodyText("Consultando tu estado…");
+        content.setBackground(gradientRect(
+                new int[]{Color.rgb(29, 39, 57), Color.rgb(19, 25, 38)}, 24,
+                Color.argb(100, 255, 211, 107)));
+        content.setElevation(dp(4));
+        TextView sectionLabel = text("CENTRO DE REVENTA", 11, true);
+        sectionLabel.setTextColor(Color.rgb(255, 211, 107));
+        content.addView(sectionLabel);
+        TextView statusLine = text("Consultando tu estado…", 15, true);
         statusLine.setTextColor(Color.WHITE);
-        content.addView(statusLine);
+        statusLine.setPadding(dp(12), dp(10), dp(12), dp(10));
+        statusLine.setBackground(roundRect(Color.argb(40, 83, 214, 183), 14,
+                Color.argb(95, 83, 214, 183)));
+        statusLine.setCompoundDrawablePadding(dp(7));
+        content.addView(statusLine, margin(0, 9, 0, 0));
         TextView linkLine = bodyText("");
-        linkLine.setTextColor(Color.rgb(255, 211, 107));
+        linkLine.setTextColor(Color.rgb(255, 220, 145));
+        linkLine.setTextSize(13);
         linkLine.setTextIsSelectable(true);
+        linkLine.setPadding(dp(12), dp(10), dp(12), dp(10));
+        linkLine.setBackground(roundRect(Color.argb(28, 255, 211, 107), 14,
+                Color.argb(70, 255, 211, 107)));
         content.addView(linkLine, margin(0, 8, 0, 0));
 
         LinearLayout applicationForm = new LinearLayout(this);
@@ -3015,13 +3036,20 @@ public final class MainActivity extends ComponentActivity {
         salesForm.setOrientation(LinearLayout.VERTICAL);
         salesForm.setVisibility(View.GONE);
         TextView salesTitle = text("Planes Premium para vender", 18, true);
+        salesTitle.setTextColor(Color.WHITE);
         salesForm.addView(salesTitle, margin(0, 16, 0, 4));
-        salesForm.addView(bodyText("Escribe el ID numérico del comprador. Debe haber iniciado el bot para poder recibir la activación."),
+        salesForm.addView(bodyText("Indica el ID de Telegram o @usuario del comprador. Debe haber iniciado el bot para que podamos localizar su cuenta."),
                 margin(0, 0, 0, 8));
-        EditText buyerId = input("ID de Telegram del comprador", android.text.InputType.TYPE_CLASS_NUMBER);
-        buyerId.setFilters(new InputFilter[]{new InputFilter.LengthFilter(20)});
+        TextView buyerLabel = text("COMPRADOR", 11, true);
+        buyerLabel.setTextColor(Color.rgb(168, 181, 203));
+        salesForm.addView(buyerLabel, margin(0, 8, 0, 2));
+        EditText buyerId = input("ID o @usuario de Telegram", android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        buyerId.setFilters(new InputFilter[]{new InputFilter.LengthFilter(33)});
         salesForm.addView(buyerId, margin(0, 2, 0, 8));
-        salesForm.addView(bodyText("Método de pago del cliente"), margin(0, 0, 0, 4));
+        TextView paymentLabel = text("MÉTODO DE PAGO", 11, true);
+        paymentLabel.setTextColor(Color.rgb(168, 181, 203));
+        salesForm.addView(paymentLabel, margin(0, 2, 0, 4));
         Spinner paymentMethod = new Spinner(this);
         ArrayAdapter<String> methods = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item,
                 new String[]{"Transfermóvil", "Saldo móvil"});
@@ -3029,7 +3057,10 @@ public final class MainActivity extends ComponentActivity {
         paymentMethod.setAdapter(methods);
         salesForm.addView(paymentMethod, margin(0, 0, 0, 10));
         TextView orderStatus = bodyText("");
-        orderStatus.setTextColor(Color.rgb(255, 211, 107));
+        orderStatus.setTextColor(Color.rgb(255, 220, 145));
+        orderStatus.setPadding(dp(12), dp(10), dp(12), dp(10));
+        orderStatus.setBackground(roundRect(Color.argb(22, 255, 211, 107), 14,
+                Color.argb(65, 255, 211, 107)));
         salesForm.addView(orderStatus, margin(0, 6, 0, 0));
         LinearLayout plans = new LinearLayout(this);
         plans.setOrientation(LinearLayout.VERTICAL);
@@ -3098,11 +3129,16 @@ public final class MainActivity extends ComponentActivity {
                                 if (planId.isEmpty() || price <= 0 || days <= 0) continue;
                                 LinearLayout planCard = card();
                                 planCard.setPadding(dp(14), dp(12), dp(14), dp(12));
-                                planCard.setBackground(roundRect(Color.argb(160, 37, 43, 58), 16,
-                                        Color.argb(90, 255, 211, 107)));
+                                planCard.setBackground(gradientRect(
+                                        new int[]{Color.rgb(36, 47, 66), Color.rgb(26, 34, 49)}, 18,
+                                        Color.argb(100, 255, 211, 107)));
+                                planCard.setElevation(dp(2));
                                 planCard.addView(text(title, 16, true));
-                                planCard.addView(bodyText(days + " días · " + price + " CUP"), margin(0, 4, 0, 0));
-                                Button requestPlan = secondaryButton("Enviar solicitud de este plan");
+                                TextView priceLabel = text(days + " días  ·  " + price + " CUP", 14, true);
+                                priceLabel.setTextColor(Color.rgb(255, 211, 107));
+                                planCard.addView(priceLabel, margin(0, 5, 0, 0));
+                                Button requestPlan = goldButton("Enviar solicitud");
+                                requestPlan.setTextSize(14);
                                 requestPlan.setOnClickListener(v -> submitResellerPremiumOrder(
                                         currentToken, planId, title, price, buyerId, paymentMethod,
                                         requestPlan, orderStatus, page));
@@ -3133,18 +3169,31 @@ public final class MainActivity extends ComponentActivity {
                                            EditText buyerIdInput, Spinner paymentPicker, Button submit,
                                            TextView feedback, View screenPage) {
         String buyerId = buyerIdInput.getText().toString().trim();
-        if (!Pattern.matches("[1-9][0-9]{0,19}", buyerId)) {
-            buyerIdInput.setError("Escribe un ID numérico de Telegram válido.");
+        String username = buyerId.startsWith("@") ? buyerId.substring(1) : buyerId;
+        boolean numericId = Pattern.matches("[1-9][0-9]{0,19}", buyerId);
+        boolean telegramUsername = Pattern.matches("[A-Za-z][A-Za-z0-9_]{4,31}", username);
+        if (!numericId && !telegramUsername) {
+            buyerIdInput.setError("Escribe un ID o un @usuario válido de Telegram.");
             return;
         }
         String method = String.valueOf(paymentPicker.getSelectedItem());
+        String fingerprint = planId + "\n" + buyerId.toLowerCase(java.util.Locale.ROOT) + "\n" + method;
+        String savedRequest = submit.getTag() instanceof String ? (String) submit.getTag() : "";
+        String requestId;
+        if (savedRequest.startsWith(fingerprint + "\n")) {
+            requestId = savedRequest.substring(fingerprint.length() + 1);
+        } else {
+            requestId = UUID.randomUUID().toString().replace("-", "");
+            submit.setTag(fingerprint + "\n" + requestId);
+        }
         submit.setEnabled(false);
+        feedback.setTextColor(Color.rgb(255, 220, 145));
         feedback.setText("Enviando solicitud al administrador…");
         new Thread(() -> {
             try {
                 JSONObject body = new JSONObject().put("plan_id", planId).put("buyer_id", buyerId)
                         .put("method", method)
-                        .put("request_id", UUID.randomUUID().toString().replace("-", ""));
+                        .put("request_id", requestId);
                 JSONObject result = request("POST", "/api/app/reseller/order", body.toString(), currentToken);
                 String orderId = result.optString("order_id", "");
                 int ownerDue = result.optInt("owner_amount_due_cup", 0);
@@ -3152,6 +3201,8 @@ public final class MainActivity extends ComponentActivity {
                 runOnUiThread(() -> {
                     if (!currentToken.equals(token) || currentPage != screenPage) return;
                     submit.setEnabled(true);
+                    submit.setTag(null);
+                    feedback.setTextColor(Color.rgb(106, 230, 174));
                     String prefix = notified ? "Solicitud enviada al administrador." :
                             "Solicitud guardada, pero no se pudo avisar al administrador.";
                     feedback.setText(prefix + "\nPedido: " + orderId + " · " + planTitle + " · " + planPrice
@@ -3164,10 +3215,43 @@ public final class MainActivity extends ComponentActivity {
                 runOnUiThread(() -> {
                     if (!currentToken.equals(token) || currentPage != screenPage) return;
                     submit.setEnabled(true);
-                    feedback.setText("No se pudo crear el pedido. Comprueba el ID, que el comprador haya iniciado el bot y que no tenga otro pedido pendiente.");
+                    feedback.setTextColor(Color.rgb(255, 137, 151));
+                    String failure = resellerOrderFailureMessage(e);
+                    feedback.setText(failure);
+                    Toast.makeText(this, failure, Toast.LENGTH_LONG).show();
                 });
             }
         }, "reseller-premium-order").start();
+    }
+
+    private String resellerOrderFailureMessage(Exception error) {
+        String detail = error == null || error.getMessage() == null ? "" : error.getMessage();
+        if (detail.contains("buyer_not_registered")) {
+            return "No encontramos esa cuenta. Pide al comprador que abra el bot y luego vuelve a intentar con su ID o @usuario.";
+        }
+        if (detail.contains("buyer_has_open_order")) {
+            return "Ese comprador ya tiene un pedido pendiente. Revisa o completa el pedido anterior antes de crear otro.";
+        }
+        if (detail.contains("buyer_username_ambiguous")) {
+            return "Ese @usuario no identifica una sola cuenta. Usa el ID numérico de Telegram del comprador.";
+        }
+        if (detail.contains("invalid_buyer_identifier") || detail.contains("invalid_reseller_order")) {
+            return "Revisa el ID o @usuario, el plan y el método de pago e inténtalo de nuevo.";
+        }
+        if (detail.contains("reseller_not_approved")) {
+            return "La cuenta de revendedor no está aprobada. Contacta al administrador.";
+        }
+        if (detail.contains("buyer_lookup_unavailable") || detail.contains("order_storage_unavailable")
+                || detail.contains("reseller_order_unavailable") || detail.contains("HTTP 5")) {
+            return "El servicio no pudo guardar el pedido ahora. Espera un momento y vuelve a intentarlo.";
+        }
+        if (detail.contains("idempotency_conflict")) {
+            return "La solicitud cambió durante el envío. Revisa los datos y vuelve a enviarla.";
+        }
+        if (detail.contains("HTTP 401")) {
+            return "La sesión del bot venció. Vuelve a vincular la aplicación e inténtalo de nuevo.";
+        }
+        return "No se pudo crear el pedido. Comprueba tu conexión y los datos del comprador.";
     }
 
     private void renderStoreCatalog(LinearLayout page, TextView balanceText, TextView balanceDetails,
