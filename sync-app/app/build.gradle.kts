@@ -11,7 +11,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.tod4s3.sync"
+        applicationId = "com.tod4s3.sync.credentials"
         minSdk = 23
         targetSdk = 35
         versionCode = 92
