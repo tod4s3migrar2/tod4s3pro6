@@ -4026,23 +4026,36 @@ def deliver_part_via_todus(part_path: Path, part_name: str, part_size: int,
     """
     client = get_todus_client()
     file_type = _todus_file_type(part_name)
+    from todus.types import FileType
+    actual_size = part_path.stat().st_size
+    if actual_size != part_size:
+        log.warning("El tamaño informado para la parte ToDus no coincide con el archivo; se usará el tamaño real.")
+        part_size = actual_size
     last_error = None
+    last_stage = "reserve"
     for attempt in range(2):
         try:
+            last_stage = "reserve"
             upload_url, download_url = client.reserve_upload_url(
                 part_size, file_type, file_name=part_name,
             )
+            last_stage = "upload_put"
+            version_name = str(getattr(client, "version_name", "") or "").strip()
+            if not version_name:
+                raise RuntimeError("Falta la versión ToDus para subir el archivo.")
             with part_path.open("rb") as handle:
                 response = client.session.put(
                     upload_url,
                     data=handle,
                     headers={
-                        "Content-Type": "application/octet-stream",
+                        "Content-Type": "image/jpeg" if file_type == FileType.PICTURE else "application/octet-stream",
                         "Content-Length": str(part_size),
+                        "User-Agent": f"ToDus {version_name} HTTP-Upload",
                     },
                     timeout=3600,
                 )
                 response.raise_for_status()
+            last_stage = "send_message"
             message_id = client.send_file_message(
                 target_number, download_url, file_type,
                 caption=part_name, file_name=part_name, file_size=part_size,
@@ -4051,6 +4064,12 @@ def deliver_part_via_todus(part_path: Path, part_name: str, part_size: int,
             return download_url
         except Exception as exc:
             last_error = exc
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            log.warning(
+                "Fallo de entrega ToDus en etapa %s (intento %d/2; %s; HTTP %s).",
+                last_stage, attempt + 1, type(exc).__name__,
+                status_code if status_code is not None else "sin código",
+            )
             if attempt == 0:
                 client = get_todus_client(force_relogin=True)
     raise RuntimeError(f"No se pudo enviar el archivo por ToDus: {type(last_error).__name__}") from last_error
