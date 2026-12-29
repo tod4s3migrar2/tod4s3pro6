@@ -1,11 +1,11 @@
 name: Publish Android update manifest
 
 on:
+  workflow_dispatch:
   push:
-    branches: [main]
+    branches: ['fix/v1.5.47-vps-auth']
     paths:
       - 'Tod4S3-Sync*.apk'
-      - '.github/workflows/android-update-manifest.yml'
 
 permissions:
   contents: write
@@ -13,9 +13,6 @@ permissions:
 jobs:
   manifest:
     runs-on: ubuntu-latest
-    env:
-      # Set this Actions variable before moving the app to a different repository.
-      ANDROID_UPDATE_MANIFEST_URL: ${{ vars.ANDROID_UPDATE_MANIFEST_URL }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,23 +60,23 @@ jobs:
           PY
           )
           digest="$(sha256sum "$selected" | awk '{print $1}')"
-          python3 - "$GITHUB_REPOSITORY" "$version_code" "$version_name" "$digest" "${ANDROID_UPDATE_MANIFEST_URL:-}" "$selected" <<'PY'
+          python3 - "$version_code" "$version_name" "$digest" "$selected" <<'PY'
           import json,sys
-          repository,code,name,digest,manifest_url,apk_file=sys.argv[1:]
+          code,name,digest,apk_file=sys.argv[1:]
           manifest={
               "version_code":int(code),
               "version_name":name,
-              "manifest_url":manifest_url or f"https://raw.githubusercontent.com/{repository}/main/web/android-update.json",
-              "apk_url":f"https://raw.githubusercontent.com/{repository}/main/{apk_file}",
+              "manifest_url":"https://server6.ltmdkz.space:9444/android-update-credentials.json",
+              "apk_url":f"https://server6.ltmdkz.space:9444/Tod4S3-Credenciales-v{name}.apk",
               "sha256":digest,
           }
-          with open("web/android-update.json","w",encoding="utf-8") as f:
+          with open("web/android-update-credentials.json","w",encoding="utf-8") as f:
               json.dump(manifest,f,ensure_ascii=False,indent=2)
               f.write("\n")
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -u -- 'Tod4S3-Sync*.apk' web/android-update.json
+          git add -A -- 'Tod4S3-Sync*.apk' web/android-update-credentials.json
           if git diff --cached --quiet; then
             echo "APK and manifest are already current."
           else

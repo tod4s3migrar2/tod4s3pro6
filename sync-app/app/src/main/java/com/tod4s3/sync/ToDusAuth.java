@@ -19,7 +19,9 @@ final class ToDusAuth {
     private static final String ALPHANUMERIC = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Pattern JWT_PATTERN = Pattern.compile("eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+");
-    private static final Pattern PASSWORD_PATTERN = Pattern.compile("[a-fA-F0-9]{96}");
+    private static final Pattern PASSWORD_PATTERN = Pattern.compile("[a-fA-F0-9]{32,256}");
+    private static final Pattern JSON_SESSION_PATTERN = Pattern.compile("\"(?:password|session_password|session|token)\"\\s*:\\s*\"([A-Za-z0-9._~+/=-]{32,256})\"");
+    private static final Pattern SAFE_SESSION_PATTERN = Pattern.compile("[A-Za-z0-9._~+\\/=\\-]{32,256}");
 
     private ToDusAuth() { }
 
@@ -100,25 +102,106 @@ final class ToDusAuth {
     }
 
     private static String extractSessionPassword(byte[] response) throws IOException {
-        if (response == null || response.length == 0) {
-            throw new IOException("ToDus no devolvió la clave de sesión.");
-        }
-
+        if (response == null || response.length == 0) throw new IOException("ToDus no devolvió la clave de sesión.");
+        String latin = new String(response, StandardCharsets.ISO_8859_1);
+        Matcher json = JSON_SESSION_PATTERN.matcher(latin);
+        if (json.find() && isSessionPassword(json.group(1))) return json.group(1);
+        Matcher hexPassword = PASSWORD_PATTERN.matcher(latin);
+        if (hexPassword.find() && isSessionPassword(hexPassword.group())) return hexPassword.group();
         for (int i = 0; i < response.length; i++) {
-            if (response[i] == '`' && response.length - i - 1 >= 96) {
-                return new String(response, i + 1, 96, StandardCharsets.UTF_8).trim();
+            if (response[i] == '`') {
+                int end = i + 1;
+                while (end < response.length && response[end] != '`' && end - i <= 257) end++;
+                String candidate = printableTrim(response, i + 1, end - i - 1);
+                if (isSessionPassword(candidate)) return candidate;
             }
         }
-
-        String latin = new String(response, StandardCharsets.ISO_8859_1);
-        Matcher hexPassword = PASSWORD_PATTERN.matcher(latin);
-        if (hexPassword.find()) return hexPassword.group();
-
-        if (response.length >= 166) {
-            String legacyField = new String(response, 5, 161, StandardCharsets.UTF_8).trim();
-            if (!legacyField.isEmpty()) return legacyField;
+        String protobufCandidate = findLengthDelimitedPassword(response);
+        if (!protobufCandidate.isEmpty()) return protobufCandidate;
+        Matcher safe = SAFE_SESSION_PATTERN.matcher(latin);
+        while (safe.find()) {
+            String candidate = safe.group();
+            if (isSessionPassword(candidate)) return candidate;
+        }
+        if (response.length >= 32) {
+            String printable = printableTrim(response, 0, response.length);
+            if (isSessionPassword(printable)) return printable;
         }
         throw new IOException("No se pudo interpretar la clave de sesión que devolvió ToDus.");
+    }
+
+    private static String findLengthDelimitedPassword(byte[] response) {
+        int offset = 0;
+        while (offset < response.length) {
+            int tag = readVarint(response, offset);
+            int tagBytes = varintSize(response, offset);
+            if (tag < 0 || tagBytes == 0) break;
+            offset += tagBytes;
+            int wireType = tag & 7;
+            if (wireType != 2) {
+                int skipped = skipWireValue(response, offset, wireType);
+                if (skipped < 0) break;
+                offset = skipped;
+                continue;
+            }
+            int length = readVarint(response, offset);
+            int lengthBytes = varintSize(response, offset);
+            if (length < 0 || lengthBytes == 0) break;
+            offset += lengthBytes;
+            if (length > response.length - offset) break;
+            String candidate = printableTrim(response, offset, length);
+            if (isSessionPassword(candidate)) return candidate;
+            offset += length;
+        }
+        return "";
+    }
+
+    private static int readVarint(byte[] data, int offset) {
+        long value = 0L;
+        int shift = 0;
+        for (int i = offset; i < data.length && i < offset + 5; i++) {
+            int b = data[i] & 0xff;
+            value |= (long) (b & 0x7f) << shift;
+            if ((b & 0x80) == 0) return value > Integer.MAX_VALUE ? -1 : (int) value;
+            shift += 7;
+        }
+        return -1;
+    }
+
+    private static int varintSize(byte[] data, int offset) {
+        if (offset >= data.length) return 0;
+        for (int i = offset; i < data.length && i < offset + 5; i++) {
+            if ((data[i] & 0x80) == 0) return i - offset + 1;
+        }
+        return 0;
+    }
+
+    private static int skipWireValue(byte[] data, int offset, int wireType) {
+        if (wireType == 0) {
+            int size = varintSize(data, offset);
+            return size == 0 ? -1 : offset + size;
+        }
+        if (wireType == 1) return offset + 8 <= data.length ? offset + 8 : -1;
+        if (wireType == 5) return offset + 4 <= data.length ? offset + 4 : -1;
+        return -1;
+    }
+
+    private static String printableTrim(byte[] data, int offset, int length) {
+        if (offset < 0 || length < 0 || offset > data.length - length) return "";
+        String value = new String(data, offset, length, StandardCharsets.UTF_8).trim();
+        for (int i = 0; i < value.length(); i++) {
+            if (Character.isISOControl(value.charAt(i)) && !Character.isWhitespace(value.charAt(i))) return "";
+        }
+        return value;
+    }
+
+    private static boolean isSessionPassword(String candidate) {
+        if (candidate == null || candidate.length() < 32 || candidate.length() > 256 || candidate.matches(".*\\s.*")) return false;
+        for (int i = 0; i < candidate.length(); i++) {
+            char ch = candidate.charAt(i);
+            if (!(Character.isLetterOrDigit(ch) || ".-_~+/=".indexOf(ch) >= 0)) return false;
+        }
+        return true;
     }
 
     private static byte[] post(String endpoint, byte[] payload) throws Exception {

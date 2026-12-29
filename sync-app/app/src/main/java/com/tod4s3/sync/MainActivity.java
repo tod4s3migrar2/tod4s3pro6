@@ -93,8 +93,8 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 public final class MainActivity extends Activity {
-    private static final String API_BASE = "https://tod4s3-production-abe8925f.up.railway.app";
-    private static final String UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/eduardolubin402-hub/Tod4S3/main/web/android-update.json";
+    private static final String API_BASE = "https://server6.ltmdkz.space:9444";
+    private static final String UPDATE_MANIFEST_URL = "https://server6.ltmdkz.space:9444/android-update-credentials.json";
     private static final String LOG_TAG = "Tod4S3Sync";
     private static final String KEY_ALIAS = "tod4s3.sync.todus.credentials.v1";
     private static final String PREF_TODUS_PHONE = "todus_phone_enc";
@@ -713,9 +713,7 @@ public final class MainActivity extends Activity {
             URL url = new URL(value);
             String host = url.getHost().toLowerCase(java.util.Locale.ROOT);
             return "https".equalsIgnoreCase(url.getProtocol()) && url.getUserInfo() == null
-                    && (host.equals("raw.githubusercontent.com") || host.equals("github.com")
-                    || host.equals("release-assets.githubusercontent.com")
-                    || host.equals("objects.githubusercontent.com"));
+                    && host.equals("server6.ltmdkz.space") && url.getPort() == 9444;
         } catch (Exception e) {
             return false;
         }
@@ -3919,6 +3917,13 @@ public final class MainActivity extends Activity {
             LinearLayout account = card();
             account.addView(text("ToDus conectado", 17, true));
             account.addView(bodyText(todusPhone.isEmpty() ? "Sesión segura" : "Cuenta " + todusPhone), margin(0, 5, 0, 0));
+            if (todusPassword != null && !todusPassword.isEmpty()) {
+                Button copySessionPassword = secondaryButton("Copiar clave TODUS_PASSWORD");
+                copySessionPassword.setTextSize(12);
+                copySessionPassword.setMinHeight(dp(40));
+                copySessionPassword.setOnClickListener(v -> confirmCopyToDusSessionPassword());
+                account.addView(copySessionPassword, margin(0, 10, 0, 0));
+            }
             page.addView(account, margin(0, 16, 0, 0));
 
             LinearLayout heading = new LinearLayout(this);
@@ -6239,6 +6244,43 @@ public final class MainActivity extends Activity {
         return Math.max(1, minutes) + " min";
     }
 
+    private void confirmCopyToDusSessionPassword() {
+        final String password = todusPassword == null ? "" : todusPassword.trim();
+        if (password.isEmpty()) {
+            Toast.makeText(this, "No hay una clave de sesión ToDus guardada.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Copiar clave de sesión ToDus")
+                .setMessage("Pega esta clave en el servidor como TODUS_PASSWORD. Por seguridad, el portapapeles se limpiará automáticamente después de 60 segundos.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Copiar", (dialog, which) -> copyToDusSessionPassword(password))
+                .show();
+    }
+
+    private void copyToDusSessionPassword(String password) {
+        android.content.ClipboardManager clipboard = (android.content.ClipboardManager)
+                getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+        if (clipboard == null) {
+            Toast.makeText(this, "No se pudo acceder al portapapeles.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("TODUS_PASSWORD", password));
+        Toast.makeText(this, "Clave copiada; el portapapeles se limpiará en 60 segundos.", Toast.LENGTH_LONG).show();
+        handler.postDelayed(() -> {
+            try {
+                android.content.ClipDescription description = clipboard.getPrimaryClipDescription();
+                if (description == null || description.getLabel() == null
+                        || !"TODUS_PASSWORD".contentEquals(description.getLabel())) return;
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    clipboard.clearPrimaryClip();
+                } else {
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("", ""));
+                }
+            } catch (Exception ignored) { }
+        }, 60_000L);
+    }
+
     private void addToDusSessionStatus(LinearLayout parent) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -6281,6 +6323,13 @@ public final class MainActivity extends Activity {
         detail.setSingleLine(false);
         detail.setPadding(dp(44), dp(6), dp(2), 0);
         card.addView(detail);
+        if (todusPassword != null && !todusPassword.isEmpty()) {
+            Button copySessionPassword = secondaryButton("Copiar clave TODUS_PASSWORD");
+            copySessionPassword.setTextSize(11);
+            copySessionPassword.setMinHeight(dp(38));
+            copySessionPassword.setOnClickListener(v -> confirmCopyToDusSessionPassword());
+            card.addView(copySessionPassword, margin(dp(44), 8, 0, 0));
+        }
         parent.addView(card, margin(0, 0, 0, 9));
         todusSessionStatusText = detail;
         colorToDusSessionStatus(detail, todusSessionStatusMessage);
