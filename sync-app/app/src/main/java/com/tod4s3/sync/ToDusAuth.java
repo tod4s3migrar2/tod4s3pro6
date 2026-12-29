@@ -71,8 +71,7 @@ final class ToDusAuth {
         ByteArrayOutputStream payload = new ByteArrayOutputStream();
         writeStringField(payload, 1, phone);
         writeStringField(payload, 2, password);
-        writeStringField(payload, 3, randomToken(150));
-        writeStringField(payload, 4, AUTH_VERSION_CODE);
+        writeStringField(payload, 3, AUTH_VERSION_CODE);
         byte[] response = post("token", payload.toByteArray());
         String raw = new String(response, StandardCharsets.UTF_8).trim();
 
@@ -106,8 +105,8 @@ final class ToDusAuth {
         String latin = new String(response, StandardCharsets.ISO_8859_1);
         Matcher json = JSON_SESSION_PATTERN.matcher(latin);
         if (json.find() && isSessionPassword(json.group(1))) return json.group(1);
-        Matcher hexPassword = PASSWORD_PATTERN.matcher(latin);
-        if (hexPassword.find() && isSessionPassword(hexPassword.group())) return hexPassword.group();
+        String protobufPassword = findRegisterPassword(response);
+        if (!protobufPassword.isEmpty()) return protobufPassword;
         for (int i = 0; i < response.length; i++) {
             if (response[i] == '`') {
                 int end = i + 1;
@@ -116,6 +115,8 @@ final class ToDusAuth {
                 if (isSessionPassword(candidate)) return candidate;
             }
         }
+        Matcher hexPassword = PASSWORD_PATTERN.matcher(latin);
+        if (hexPassword.find() && isSessionPassword(hexPassword.group())) return hexPassword.group();
         String protobufCandidate = findLengthDelimitedPassword(response);
         if (!protobufCandidate.isEmpty()) return protobufCandidate;
         Matcher safe = SAFE_SESSION_PATTERN.matcher(latin);
@@ -128,6 +129,33 @@ final class ToDusAuth {
             if (isSessionPassword(printable)) return printable;
         }
         throw new IOException("No se pudo interpretar la clave de sesión que devolvió ToDus.");
+    }
+
+    private static String findRegisterPassword(byte[] response) {
+        int offset = 0;
+        while (offset < response.length) {
+            int tag = readVarint(response, offset);
+            int tagBytes = varintSize(response, offset);
+            if (tag <= 0 || tagBytes == 0) return "";
+            offset += tagBytes;
+            int fieldNumber = tag >>> 3;
+            int wireType = tag & 7;
+            if (wireType == 2) {
+                int length = readVarint(response, offset);
+                int lengthBytes = varintSize(response, offset);
+                if (length < 0 || lengthBytes == 0) return "";
+                offset += lengthBytes;
+                if (length > response.length - offset) return "";
+                String candidate = printableTrim(response, offset, length);
+                if (fieldNumber == 1) return isSessionPassword(candidate) ? candidate : "";
+                offset += length;
+                continue;
+            }
+            int skipped = skipWireValue(response, offset, wireType);
+            if (skipped < 0) return "";
+            offset = skipped;
+        }
+        return "";
     }
 
     private static String findLengthDelimitedPassword(byte[] response) {
