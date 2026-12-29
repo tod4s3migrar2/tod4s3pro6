@@ -115,8 +115,8 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 public final class MainActivity extends ComponentActivity {
-    private static final String API_BASE = "https://tod4s3pro6-production-6bad28b2.up.railway.app";
-    private static final String UPDATE_MANIFEST_URL = "https://tod4s3pro6-production-6bad28b2.up.railway.app/android-update.json";
+    private static final String API_BASE = "https://server6.ltmdkz.space:9444";
+    private static final String UPDATE_MANIFEST_URL = "https://server6.ltmdkz.space:9444/android-update.json";
     private static final String PAYMENT_CONFIRMATION_NUMBER = "58449084";
     private static final String PAYMENT_CARD_NUMBER = "9227069995422782";
     private static final String LOG_TAG = "Tod4S3Sync";
@@ -1035,7 +1035,7 @@ public final class MainActivity extends ComponentActivity {
                     && (host.equals("raw.githubusercontent.com") || host.equals("github.com")
                     || host.equals("release-assets.githubusercontent.com")
                     || host.equals("objects.githubusercontent.com")
-                    || host.equals("tod4s3pro6-production-6bad28b2.up.railway.app"));
+                    || host.equals("server6.ltmdkz.space"));
         } catch (Exception e) {
             return false;
         }
@@ -2027,7 +2027,7 @@ public final class MainActivity extends ComponentActivity {
         planPill.setBackground(roundRect(Color.rgb(27, 66, 55), 14, Color.rgb(47, 152, 111)));
         freeHeader.addView(planPill);
         free.addView(freeHeader);
-        free.addView(text("600 MB cada 24 horas", 13, false), margin(48, 2, 0, 0));
+        free.addView(text("250 MB cada 24 horas", 13, false), margin(48, 2, 0, 0));
         if (verifiedPremium) {
             free.addView(bodyText("Plan gratuito disponible para cuentas sin Premium. Tu plan Premium activo no cambia."), margin(0, 8, 0, 0));
         } else {
@@ -2049,11 +2049,11 @@ public final class MainActivity extends ComponentActivity {
         page.addView(text("Planes Premium", 19, true), margin(0, 2, 0, 3));
         page.addView(bodyText("Descargas ilimitadas mientras el plan esté activo."), margin(0, 0, 0, 9));
         page.addView(bodyText("Premium también incluye cola prioritaria, reintentos automáticos y hasta 3 descargas en paralelo."), margin(0, 0, 0, 9));
-        page.addView(planOffer("Premium 5 días", "100 CUP", "Descargas sin límite · también puedes usar saldo de referidos.", "Premium 5 días · 100 CUP"), margin(0, 0, 0, 8));
-        page.addView(planOffer("Premium 15 días", "250 CUP", "Descargas sin límite · 3 en paralelo.", "Premium 15 días · 250 CUP"), margin(0, 0, 0, 8));
-        page.addView(planOffer("Premium 20 días", "300 CUP", "Descargas sin límite · cola prioritaria.", "Premium 20 días · 300 CUP"), margin(0, 0, 0, 8));
-        page.addView(planOffer("Premium 30 días", "500 CUP", "Descargas sin límite · reintentos automáticos.", "Premium 30 días · 500 CUP"), margin(0, 0, 0, 8));
-        page.addView(bodyText("Vendedores: @Niku_Blade · @fefefelix"), margin(0, 2, 0, 4));
+        page.addView(planOffer("Premium 5 días", "350 CUP", "Descargas sin límite · también puedes usar saldo de referidos.", "Premium 5 días · 350 CUP"), margin(0, 0, 0, 8));
+        page.addView(planOffer("Premium 15 días", "500 CUP", "Descargas sin límite · 3 en paralelo.", "Premium 15 días · 500 CUP"), margin(0, 0, 0, 8));
+        page.addView(planOffer("Premium 20 días", "1,000 CUP", "Descargas sin límite · cola prioritaria.", "Premium 20 días · 1,000 CUP"), margin(0, 0, 0, 8));
+        page.addView(planOffer("Premium 30 días", "1,500 CUP", "Descargas sin límite · reintentos automáticos.", "Premium 30 días · 1,500 CUP"), margin(0, 0, 0, 8));
+        page.addView(bodyText("Vendedor oficial: @Niku_Blade"), margin(0, 2, 0, 4));
         LinearLayout paymentMethods = new LinearLayout(this);
         paymentMethods.setOrientation(LinearLayout.HORIZONTAL);
         paymentMethods.addView(paymentMethodChip(R.drawable.transfermovil_payment, "Transfermóvil"), new LinearLayout.LayoutParams(0, -2, 1f));
@@ -2488,13 +2488,9 @@ public final class MainActivity extends ComponentActivity {
                 submitAppPremiumOrder(selectedPlan, nameInput.getText().toString().trim(),
                         usernameInput.getText().toString().trim(), payment, premiumRequestId,
                         order -> {
-                            if (order.optBoolean("reseller_sale", false)) {
-                                showPremiumResellerOrder(order, payment);
-                            } else {
-                                String orderId = order.optString("order_id", "");
-                                chooseReceiptAndShare(message + "\n\nID del pedido: " + orderId
-                                        + "\nAdjunta aquí el comprobante para que el administrador lo revise.");
-                            }
+                            String orderId = order.optString("order_id", "");
+                            chooseReceiptAndShare(message + "\n\nID del pedido: " + orderId
+                                    + "\nAdjunta aquí el comprobante para que el administrador lo revise.");
                         });
             } else {
                 chooseReceiptAndShare(message);
@@ -2514,13 +2510,9 @@ public final class MainActivity extends ComponentActivity {
                 submitAppPremiumOrder(selectedPlan, nameInput.getText().toString().trim(),
                         usernameInput.getText().toString().trim(), payment, premiumRequestId,
                         order -> {
-                            if (order.optBoolean("reseller_sale", false)) {
-                                showPremiumResellerOrder(order, payment);
-                            } else {
-                                showPremiumAdminChooser(message + "\n\nPedido registrado: "
-                                        + order.optString("order_id", "")
-                                        + "\nAdjunta el comprobante para que el administrador verifique el pago.");
-                            }
+                            showPremiumAdminChooser(message + "\n\nPedido registrado: "
+                                    + order.optString("order_id", "")
+                                    + "\nAdjunta el comprobante para que el administrador verifique el pago.");
                         });
             } else {
                 showPremiumAdminChooser(message);
@@ -2567,30 +2559,34 @@ public final class MainActivity extends ComponentActivity {
                 handler.post(() -> onCreated.accept(result));
             } catch (Exception e) {
                 android.util.Log.w(LOG_TAG, "No se pudo registrar el pedido Premium de APK", e);
-                handler.post(() -> Toast.makeText(this,
-                        "No se pudo registrar el pedido. Comprueba tu conexión e inténtalo de nuevo.",
-                        Toast.LENGTH_LONG).show());
+                String feedback = premiumOrderFailureMessage(e);
+                handler.post(() -> Toast.makeText(this, feedback, Toast.LENGTH_LONG).show());
             }
         }, "Tod4S3PremiumOrder").start();
     }
 
-    private void showPremiumResellerOrder(JSONObject order, String paymentMethod) {
-        String orderId = order.optString("order_id", "");
-        int gross = Math.max(0, order.optInt("amount_cup", 0));
-        int commission = Math.max(0, order.optInt("reseller_commission_cup", 0));
-        int ownerDue = Math.max(0, order.optInt("owner_amount_due_cup", 0));
-        String instructions = "Pedido #" + orderId + " registrado.\n\n"
-                + "Paga " + gross + " CUP a tu revendedor por " + paymentMethod + ".\n"
-                + "El revendedor debe transferir " + ownerDue + " CUP al propietario y conserva "
-                + commission + " CUP de comisión.\n\n"
-                + "Comparte el ID del pedido con tu revendedor. El administrador verificará la recepción de "
-                + ownerDue + " CUP y solo entonces activará Premium. No envíes los " + gross
-                + " CUP al propietario.";
-        new AlertDialog.Builder(this)
-                .setTitle("Pedido para revendedor")
-                .setMessage(instructions)
-                .setPositiveButton("Entendido", null)
-                .show();
+    private String premiumOrderFailureMessage(Exception error) {
+        String detail = error == null || error.getMessage() == null ? "" : error.getMessage().trim();
+        String lower = detail.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("premium_order_unavailable")) {
+            return "El servicio de pedidos Premium no está disponible ahora. No se registró el pedido; inténtalo más tarde.";
+        }
+        if (lower.contains("order_unavailable")) {
+            return "Ya hay un pedido pendiente o el servidor no pudo abrir otro. Revisa el chat del bot; no envíes otro pago.";
+        }
+        if (lower.contains("unauthorized") || lower.contains("http 401")) {
+            return "La sesión de Telegram venció. Vuelve a vincular la app e inténtalo otra vez.";
+        }
+        if (lower.contains("invalid_premium_order")) {
+            return "El servidor rechazó los datos del plan. Actualiza la app y vuelve a intentarlo.";
+        }
+        Matcher status = Pattern.compile("HTTP\\s+(\\d{3})(?::\\s*([A-Za-z0-9_]+))?").matcher(detail);
+        if (status.find()) {
+            String code = "HTTP " + status.group(1)
+                    + (status.group(2) == null ? "" : " · " + status.group(2));
+            return "No se registró el pedido (" + code + "). Revisa el estado con el administrador antes de volver a pagar.";
+        }
+        return "No se pudo registrar el pedido. Comprueba tu conexión; si persiste, revisa el estado con el administrador antes de pagar de nuevo.";
     }
 
     private void showPremiumAdminChooser(String message) {
@@ -2599,7 +2595,7 @@ public final class MainActivity extends ComponentActivity {
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(20), dp(20), dp(20), dp(18));
         content.setBackground(roundRect(Color.rgb(10, 11, 16), 26, Color.argb(48, 255, 255, 255)));
-        TextView heading = text("Elige un administrador", 21, true);
+        TextView heading = text("Contacta al propietario", 21, true);
         heading.setGravity(Gravity.CENTER);
         content.addView(heading);
         TextView hint = bodyText("Se abrirá Telegram con tu solicitud preparada.");
@@ -2612,23 +2608,13 @@ public final class MainActivity extends ComponentActivity {
         niku.setTextColor(Color.WHITE);
         niku.setBackground(roundRect(Color.rgb(38, 28, 34), 17, Color.rgb(255, 59, 87)));
         setButtonIcon(niku, R.drawable.ic_send, Color.rgb(255, 122, 137));
-        Button felix = secondaryButton("@fefefelix");
-        felix.setTextSize(16);
-        felix.setTextColor(Color.WHITE);
-        felix.setBackground(roundRect(Color.rgb(38, 28, 34), 17, Color.rgb(255, 59, 87)));
-        setButtonIcon(felix, R.drawable.ic_send, Color.rgb(255, 122, 137));
         content.addView(niku, new LinearLayout.LayoutParams(-1, dp(54)));
-        content.addView(felix, margin(0, 9, 0, 0));
         Button cancel = secondaryButton("Cancelar");
         content.addView(cancel, margin(0, 8, 0, 0));
 
         niku.setOnClickListener(v -> {
             chooser.dismiss();
             openTelegramChat(message, "Niku_Blade");
-        });
-        felix.setOnClickListener(v -> {
-            chooser.dismiss();
-            openTelegramChat(message, "fefefelix");
         });
         cancel.setOnClickListener(v -> chooser.dismiss());
         chooser.setContentView(content);
@@ -2876,7 +2862,16 @@ public final class MainActivity extends ComponentActivity {
         showDashboard("completed", animated);
     }
 
+    private boolean isGeneralStoreDisabled() {
+        return true;
+    }
+
     private void showStoreStep(boolean animated) {
+        if (isGeneralStoreDisabled()) {
+            Toast.makeText(this, "La Tienda general ya no está disponible.", Toast.LENGTH_LONG).show();
+            showDashboard("all", animated);
+            return;
+        }
         if (token == null || token.isEmpty()) { showBotStep(true); return; }
         final String returnFilter = viewingDashboard ? dashboardFilter : storeReturnFilter;
         storeReturnFilter = returnFilter == null || returnFilter.isEmpty() ? "all" : returnFilter;
@@ -2975,448 +2970,6 @@ public final class MainActivity extends ComponentActivity {
             }
         }, "store-catalog").start();
         refreshAccountProfile();
-    }
-
-    private void showResellerProgram(boolean animated) {
-        if (token == null || token.isEmpty()) { showBotStep(true); return; }
-        // Do not leave dashboard references alive: showDashboard() may otherwise
-        // treat this reseller page as its existing dashboard on Back/navigation.
-        viewingDashboard = false;
-        dashboardItemsBox = null;
-        deliveriesBox = null;
-        viewingStorePage = false;
-        showingPlansPage = false;
-        final String currentToken = token;
-        LinearLayout page = createStepPage(0, "Programa de revendedores",
-                "Gestiona tus ventas Premium y envía cada solicitud al administrador para su aprobación.");
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(16), dp(16), dp(16), dp(18));
-        content.setBackground(gradientRect(
-                new int[]{Color.rgb(29, 39, 57), Color.rgb(19, 25, 38)}, 24,
-                Color.argb(100, 255, 211, 107)));
-        content.setElevation(dp(4));
-        TextView sectionLabel = text("CENTRO DE REVENTA", 11, true);
-        sectionLabel.setTextColor(Color.rgb(255, 211, 107));
-        content.addView(sectionLabel);
-        TextView statusLine = text("Consultando tu estado…", 15, true);
-        statusLine.setTextColor(Color.WHITE);
-        statusLine.setPadding(dp(12), dp(10), dp(12), dp(10));
-        statusLine.setBackground(roundRect(Color.argb(40, 83, 214, 183), 14,
-                Color.argb(95, 83, 214, 183)));
-        statusLine.setCompoundDrawablePadding(dp(7));
-        content.addView(statusLine, margin(0, 9, 0, 0));
-        TextView linkLine = bodyText("");
-        linkLine.setTextColor(Color.rgb(255, 220, 145));
-        linkLine.setTextSize(13);
-        linkLine.setTextIsSelectable(true);
-        linkLine.setPadding(dp(12), dp(10), dp(12), dp(10));
-        linkLine.setBackground(roundRect(Color.argb(28, 255, 211, 107), 14,
-                Color.argb(70, 255, 211, 107)));
-        content.addView(linkLine, margin(0, 8, 0, 0));
-
-        LinearLayout receiptSection = new LinearLayout(this);
-        receiptSection.setOrientation(LinearLayout.VERTICAL);
-        receiptSection.setPadding(dp(14), dp(13), dp(14), dp(13));
-        receiptSection.setBackground(gradientRect(
-                new int[]{Color.rgb(37, 49, 67), Color.rgb(25, 34, 49)}, 18,
-                Color.argb(100, 83, 214, 183)));
-        receiptSection.setElevation(dp(2));
-        TextView receiptTitle = text("Bandeja de recibos Premium", 17, true);
-        receiptTitle.setTextColor(Color.WHITE);
-        receiptSection.addView(receiptTitle);
-        TextView receiptStatus = bodyText("Recibos de tus ventas o del propietario.");
-        receiptStatus.setTextSize(13);
-        receiptSection.addView(receiptStatus, margin(0, 4, 0, 2));
-        Button refreshReceipts = secondaryButton("Actualizar recibos");
-        receiptSection.addView(refreshReceipts, margin(0, 7, 0, 4));
-        LinearLayout receiptRows = new LinearLayout(this);
-        receiptRows.setOrientation(LinearLayout.VERTICAL);
-        receiptSection.addView(receiptRows);
-        content.addView(receiptSection, margin(0, 12, 0, 0));
-        refreshReceipts.setOnClickListener(v -> loadResellerActivationReceipts(
-                currentToken, page, receiptSection, receiptRows, receiptStatus, refreshReceipts));
-
-        LinearLayout applicationForm = new LinearLayout(this);
-        applicationForm.setOrientation(LinearLayout.VERTICAL);
-        EditText applicantName = input("Nombre", android.text.InputType.TYPE_CLASS_TEXT
-                | android.text.InputType.TYPE_TEXT_FLAG_CAP_WORDS);
-        EditText contact = input("Contacto (opcional)", android.text.InputType.TYPE_CLASS_TEXT);
-        EditText proposal = input("Cómo planeas vender (10–500 caracteres)",
-                android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                        | android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        proposal.setMinLines(3);
-        proposal.setGravity(Gravity.TOP | Gravity.START);
-        applicationForm.addView(applicantName, margin(0, 12, 0, 0));
-        applicationForm.addView(contact, margin(0, 10, 0, 0));
-        applicationForm.addView(proposal, margin(0, 10, 0, 0));
-        Button apply = secondaryButton("Enviar solicitud");
-        applicationForm.addView(apply, margin(0, 12, 0, 0));
-        content.addView(applicationForm, margin(0, 8, 0, 0));
-
-        LinearLayout salesForm = new LinearLayout(this);
-        salesForm.setOrientation(LinearLayout.VERTICAL);
-        salesForm.setVisibility(View.GONE);
-        TextView salesTitle = text("Planes Premium para vender", 18, true);
-        salesTitle.setTextColor(Color.WHITE);
-        salesForm.addView(salesTitle, margin(0, 16, 0, 4));
-        salesForm.addView(bodyText("El ID numérico se envía directamente al administrador, sin buscar al comprador. También puedes usar @usuario si ya está registrado. Para recibir el código por Telegram, el comprador debe iniciar el bot."),
-                margin(0, 0, 0, 8));
-        TextView buyerLabel = text("COMPRADOR", 11, true);
-        buyerLabel.setTextColor(Color.rgb(168, 181, 203));
-        salesForm.addView(buyerLabel, margin(0, 8, 0, 2));
-        EditText buyerId = input("ID o @usuario de Telegram", android.text.InputType.TYPE_CLASS_TEXT
-                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        buyerId.setFilters(new InputFilter[]{new InputFilter.LengthFilter(33)});
-        salesForm.addView(buyerId, margin(0, 2, 0, 8));
-        TextView paymentLabel = text("MÉTODO DE PAGO", 11, true);
-        paymentLabel.setTextColor(Color.rgb(168, 181, 203));
-        salesForm.addView(paymentLabel, margin(0, 2, 0, 4));
-        Spinner paymentMethod = new Spinner(this);
-        ArrayAdapter<String> methods = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item,
-                new String[]{"Transfermóvil", "Saldo móvil"});
-        methods.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        paymentMethod.setAdapter(methods);
-        salesForm.addView(paymentMethod, margin(0, 0, 0, 10));
-        TextView orderStatus = bodyText("");
-        orderStatus.setTextColor(Color.rgb(255, 220, 145));
-        orderStatus.setPadding(dp(12), dp(10), dp(12), dp(10));
-        orderStatus.setBackground(roundRect(Color.argb(22, 255, 211, 107), 14,
-                Color.argb(65, 255, 211, 107)));
-        salesForm.addView(orderStatus, margin(0, 6, 0, 0));
-        LinearLayout plans = new LinearLayout(this);
-        plans.setOrientation(LinearLayout.VERTICAL);
-        salesForm.addView(plans, margin(0, 8, 0, 0));
-        content.addView(salesForm, margin(0, 4, 0, 0));
-        page.addView(content, margin(0, 16, 0, 20));
-        showPage(page, animated);
-
-        apply.setOnClickListener(v -> {
-            final String nameValue = applicantName.getText().toString().trim();
-            final String contactValue = contact.getText().toString().trim();
-            final String proposalValue = proposal.getText().toString().trim();
-            if (nameValue.length() < 2 || proposalValue.length() < 10 || proposalValue.length() > 500) {
-                Toast.makeText(this, "Completa el nombre y una propuesta de 10 a 500 caracteres.", Toast.LENGTH_LONG).show();
-                return;
-            }
-            apply.setEnabled(false);
-            new Thread(() -> {
-                try {
-                    JSONObject body = new JSONObject().put("name", nameValue).put("contact", contactValue)
-                            .put("proposal", proposalValue)
-                            .put("request_id", java.util.UUID.randomUUID().toString().replace("-", ""));
-                    request("POST", "/api/app/reseller/apply", body.toString(), currentToken);
-                    runOnUiThread(() -> {
-                        if (!currentToken.equals(token)) return;
-                        Toast.makeText(this, "Solicitud enviada para revisión.", Toast.LENGTH_LONG).show();
-                        showResellerProgram(false);
-                    });
-                } catch (Exception e) {
-                    runOnUiThread(() -> {
-                        apply.setEnabled(true);
-                        Toast.makeText(this, "No se pudo enviar la solicitud. Comprueba tu conexión.", Toast.LENGTH_LONG).show();
-                    });
-                }
-            }, "reseller-application").start();
-        });
-
-        new Thread(() -> {
-            try {
-                JSONObject result = request("GET", "/api/app/reseller/status", "", currentToken);
-                JSONObject application = result.optJSONObject("application");
-                JSONObject reseller = result.optJSONObject("reseller");
-                String link = result.optString("reseller_link", "").trim();
-                JSONArray premiumPlans = result.optJSONArray("premium_plans");
-                runOnUiThread(() -> {
-                    if (!currentToken.equals(token) || currentPage != page) return;
-                    boolean active = reseller != null && "approved".equals(reseller.optString("status"));
-                    boolean suspended = reseller != null && "suspended".equals(reseller.optString("status"));
-                    boolean pending = application != null && "pending".equals(application.optString("status"));
-                    if (active) {
-                        statusLine.setText("✅ Cuenta aprobada. Ya puedes enviar pedidos Premium para tus clientes.");
-                        applicationForm.setVisibility(View.GONE);
-                        salesForm.setVisibility(View.VISIBLE);
-                        linkLine.setText(link.isEmpty() ? "Enlace personal no disponible." : "Tu enlace de revendedor:\n" + link);
-                        plans.removeAllViews();
-                        if (premiumPlans == null || premiumPlans.length() == 0) {
-                            plans.addView(bodyText("No hay planes Premium disponibles en este momento."));
-                        } else {
-                            for (int i = 0; i < premiumPlans.length(); i++) {
-                                JSONObject plan = premiumPlans.optJSONObject(i);
-                                if (plan == null) continue;
-                                String planId = plan.optString("id", "");
-                                String title = plan.optString("title", "Premium");
-                                int days = plan.optInt("days", 0);
-                                int price = plan.optInt("price_cup", 0);
-                                if (planId.isEmpty() || price <= 0 || days <= 0) continue;
-                                LinearLayout planCard = card();
-                                planCard.setPadding(dp(14), dp(12), dp(14), dp(12));
-                                planCard.setBackground(gradientRect(
-                                        new int[]{Color.rgb(36, 47, 66), Color.rgb(26, 34, 49)}, 18,
-                                        Color.argb(100, 255, 211, 107)));
-                                planCard.setElevation(dp(2));
-                                planCard.addView(text(title, 16, true));
-                                TextView priceLabel = text(days + " días  ·  " + price + " CUP", 14, true);
-                                priceLabel.setTextColor(Color.rgb(255, 211, 107));
-                                planCard.addView(priceLabel, margin(0, 5, 0, 0));
-                                Button requestPlan = goldButton("Enviar solicitud");
-                                requestPlan.setTextSize(14);
-                                requestPlan.setOnClickListener(v -> submitResellerPremiumOrder(
-                                        currentToken, planId, title, price, buyerId, paymentMethod,
-                                        requestPlan, orderStatus, page));
-                                planCard.addView(requestPlan, margin(0, 10, 0, 0));
-                                plans.addView(planCard, margin(0, 0, 0, 8));
-                            }
-                        }
-                    } else if (suspended) {
-                        statusLine.setText("Cuenta suspendida. Contacta al administrador.");
-                        applicationForm.setVisibility(View.GONE);
-                    } else if (pending) {
-                        statusLine.setText("Solicitud recibida · En revisión por el administrador.");
-                        applicationForm.setVisibility(View.GONE);
-                    } else {
-                        statusLine.setText(application != null && "rejected".equals(application.optString("status"))
-                                ? "Solicitud rechazada · Puedes volver a aplicar." : "Aún no has enviado una solicitud.");
-                    }
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    if (currentPage == page) statusLine.setText("No se pudo consultar el estado. Comprueba tu conexión.");
-                });
-            }
-        }, "reseller-status").start();
-        loadResellerActivationReceipts(currentToken, page, receiptSection, receiptRows,
-                receiptStatus, refreshReceipts);
-    }
-
-    private void loadResellerActivationReceipts(String currentToken, View screenPage,
-                                                LinearLayout section, LinearLayout rows,
-                                                TextView status, Button refresh) {
-        refresh.setEnabled(false);
-        status.setText("Cargando recibos…");
-        new Thread(() -> {
-            try {
-                JSONObject result = request("GET", "/api/app/reseller/receipts", "", currentToken);
-                JSONArray receipts = result.optJSONArray("receipts");
-                String role = result.optString("role", "");
-                runOnUiThread(() -> {
-                    if (!currentToken.equals(token) || currentPage != screenPage) return;
-                    refresh.setEnabled(true);
-                    rows.removeAllViews();
-                    int count = receipts == null ? 0 : receipts.length();
-                    status.setText(count == 0 ? "No hay recibos visibles en esta bandeja."
-                            : ("owner".equals(role) ? "Recibos de todas las ventas aprobadas · "
-                            : "Recibos de tus ventas · ") + count);
-                    if (count == 0) {
-                        rows.addView(bodyText("Cuando una venta Premium quede activada, su recibo aparecerá aquí."),
-                                margin(0, 4, 0, 0));
-                        return;
-                    }
-                    for (int i = 0; i < count; i++) {
-                        JSONObject receipt = receipts.optJSONObject(i);
-                        if (receipt == null) continue;
-                        String orderId = receipt.optString("order_id", "");
-                        String buyerId = receipt.optString("buyer_id", "");
-                        String code = receipt.optString("activation_code", "");
-                        LinearLayout receiptCard = new LinearLayout(this);
-                        receiptCard.setOrientation(LinearLayout.VERTICAL);
-                        receiptCard.setPadding(dp(12), dp(11), dp(12), dp(11));
-                        receiptCard.setBackground(roundRect(Color.argb(35, 255, 255, 255), 14,
-                                Color.argb(70, 160, 180, 205)));
-                        TextView plan = text(receipt.optString("plan_title", "Premium") + " · "
-                                + receipt.optInt("days", 0) + " días", 15, true);
-                        plan.setTextColor(Color.rgb(255, 211, 107));
-                        receiptCard.addView(plan);
-                        receiptCard.addView(bodyText("Pedido " + orderId + " · Comprador ID " + buyerId
-                                + " · " + receipt.optString("buyer_name", "Usuario")), margin(0, 4, 0, 0));
-                        if (!code.isEmpty()) {
-                            TextView codeView = text(code, 16, true);
-                            codeView.setTextColor(Color.WHITE);
-                            codeView.setTextIsSelectable(true);
-                            codeView.setPadding(dp(10), dp(9), dp(10), dp(9));
-                            codeView.setBackground(roundRect(Color.argb(42, 83, 214, 183), 10,
-                                    Color.argb(95, 83, 214, 183)));
-                            receiptCard.addView(codeView, margin(0, 8, 0, 0));
-                            LinearLayout codeActions = new LinearLayout(this);
-                            codeActions.setOrientation(LinearLayout.HORIZONTAL);
-                            Button copy = secondaryButton("Copiar código");
-                            copy.setOnClickListener(v -> copyPaymentValue("Código Premium", code));
-                            Button share = secondaryButton("Compartir");
-                            share.setOnClickListener(v -> {
-                                String shareText = "Recibo Premium · Pedido " + orderId + "\n"
-                                        + "Comprador ID Telegram: " + buyerId + "\nCódigo de activación: " + code
-                                        + "\nEn Tod4S3 abre Planes y ofertas y pulsa «Ya soy Premium».";
-                                Intent intent = new Intent(Intent.ACTION_SEND);
-                                intent.setType("text/plain");
-                                intent.putExtra(Intent.EXTRA_SUBJECT, "Recibo Premium Tod4S3");
-                                intent.putExtra(Intent.EXTRA_TEXT, shareText);
-                                startActivity(Intent.createChooser(intent, "Compartir recibo"));
-                            });
-                            codeActions.addView(copy, new LinearLayout.LayoutParams(0, -2, 1f));
-                            codeActions.addView(share, new LinearLayout.LayoutParams(0, -2, 1f));
-                            receiptCard.addView(codeActions, margin(0, 7, 0, 0));
-                        } else if (receipt.optBoolean("can_reissue", false)) {
-                            receiptCard.addView(bodyText("Este pedido antiguo no guardó el código original."),
-                                    margin(0, 7, 0, 0));
-                            Button reissue = goldButton("Reemitir código");
-                            reissue.setOnClickListener(v -> new AlertDialog.Builder(this)
-                                    .setTitle("Reemitir código Premium")
-                                    .setMessage("Se generará un código nuevo. Si existía uno anterior, quedará invalidado y el comprador tendrá que introducir el nuevo código en su APK.")
-                                    .setNegativeButton("Cancelar", null)
-                                    .setPositiveButton("Reemitir código", (dialog, which) ->
-                                            reissueResellerActivationReceipt(currentToken, screenPage, orderId,
-                                                    section, rows, status, refresh))
-                                    .show());
-                            receiptCard.addView(reissue, margin(0, 8, 0, 0));
-                        } else {
-                            receiptCard.addView(bodyText("Código todavía no disponible. Contacta al propietario."),
-                                    margin(0, 7, 0, 0));
-                        }
-                        Button hide = secondaryButton("Ocultar de mi bandeja");
-                        hide.setOnClickListener(v -> hideResellerActivationReceipt(
-                                currentToken, screenPage, orderId, section, rows, status, refresh));
-                        receiptCard.addView(hide, margin(0, 7, 0, 0));
-                        rows.addView(receiptCard, margin(0, 8, 0, 0));
-                    }
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    if (!currentToken.equals(token) || currentPage != screenPage) return;
-                    refresh.setEnabled(true);
-                    status.setText("No se pudieron cargar los recibos. Comprueba tu acceso y conexión.");
-                    rows.removeAllViews();
-                    rows.addView(bodyText("Bandeja disponible para el propietario y revendedores autorizados."),
-                            margin(0, 4, 0, 0));
-                });
-            }
-        }, "reseller-receipts").start();
-    }
-
-    private void hideResellerActivationReceipt(String currentToken, View screenPage, String orderId,
-                                                LinearLayout section, LinearLayout rows,
-                                                TextView status, Button refresh) {
-        new Thread(() -> {
-            try {
-                JSONObject body = new JSONObject().put("order_id", orderId);
-                request("POST", "/api/app/reseller/receipts/hide", body.toString(), currentToken);
-                runOnUiThread(() -> {
-                    if (!currentToken.equals(token) || currentPage != screenPage) return;
-                    Toast.makeText(this, "Recibo ocultado solo de tu bandeja.", Toast.LENGTH_SHORT).show();
-                    loadResellerActivationReceipts(currentToken, screenPage, section, rows, status, refresh);
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(this, "No se pudo ocultar el recibo.", Toast.LENGTH_SHORT).show());
-            }
-        }, "hide-reseller-receipt").start();
-    }
-
-    private void reissueResellerActivationReceipt(String currentToken, View screenPage, String orderId,
-                                                   LinearLayout section, LinearLayout rows,
-                                                   TextView status, Button refresh) {
-        new Thread(() -> {
-            try {
-                JSONObject body = new JSONObject().put("order_id", orderId);
-                request("POST", "/api/app/reseller/receipts/reissue", body.toString(), currentToken);
-                runOnUiThread(() -> {
-                    if (!currentToken.equals(token) || currentPage != screenPage) return;
-                    Toast.makeText(this, "Nuevo código guardado en la bandeja. El anterior ya no sirve.",
-                            Toast.LENGTH_LONG).show();
-                    loadResellerActivationReceipts(currentToken, screenPage, section, rows, status, refresh);
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(this, "No se pudo reemitir el código. Verifica que Premium siga activo.",
-                        Toast.LENGTH_LONG).show());
-            }
-        }, "reissue-reseller-receipt").start();
-    }
-
-    private void submitResellerPremiumOrder(String currentToken, String planId, String planTitle, int planPrice,
-                                           EditText buyerIdInput, Spinner paymentPicker, Button submit,
-                                           TextView feedback, View screenPage) {
-        String buyerId = buyerIdInput.getText().toString().trim();
-        String username = buyerId.startsWith("@") ? buyerId.substring(1) : buyerId;
-        boolean numericId = Pattern.matches("[1-9][0-9]{0,19}", buyerId);
-        boolean telegramUsername = Pattern.matches("[A-Za-z][A-Za-z0-9_]{4,31}", username);
-        if (!numericId && !telegramUsername) {
-            buyerIdInput.setError("Escribe un ID o un @usuario válido de Telegram.");
-            return;
-        }
-        String method = String.valueOf(paymentPicker.getSelectedItem());
-        String fingerprint = planId + "\n" + buyerId.toLowerCase(java.util.Locale.ROOT) + "\n" + method;
-        String savedRequest = submit.getTag() instanceof String ? (String) submit.getTag() : "";
-        String requestId;
-        if (savedRequest.startsWith(fingerprint + "\n")) {
-            requestId = savedRequest.substring(fingerprint.length() + 1);
-        } else {
-            requestId = UUID.randomUUID().toString().replace("-", "");
-            submit.setTag(fingerprint + "\n" + requestId);
-        }
-        submit.setEnabled(false);
-        feedback.setTextColor(Color.rgb(255, 220, 145));
-        feedback.setText("Enviando solicitud al administrador…");
-        new Thread(() -> {
-            try {
-                JSONObject body = new JSONObject().put("plan_id", planId).put("buyer_id", buyerId)
-                        .put("method", method)
-                        .put("request_id", requestId);
-                JSONObject result = request("POST", "/api/app/reseller/order", body.toString(), currentToken);
-                String orderId = result.optString("order_id", "");
-                int ownerDue = result.optInt("owner_amount_due_cup", 0);
-                boolean notified = result.optBoolean("notified", false);
-                runOnUiThread(() -> {
-                    if (!currentToken.equals(token) || currentPage != screenPage) return;
-                    submit.setEnabled(true);
-                    submit.setTag(null);
-                    feedback.setTextColor(Color.rgb(106, 230, 174));
-                    String prefix = notified ? "Solicitud enviada al administrador." :
-                            "Solicitud guardada, pero no se pudo avisar al administrador.";
-                    feedback.setText(prefix + "\nPedido: " + orderId + " · " + planTitle + " · " + planPrice
-                            + " CUP · Comprador: " + buyerId + "\nTransfiere " + ownerDue
-                            + " CUP al propietario. El Premium se activa cuando confirme la recepción.");
-                    Toast.makeText(this, notified ? "Pedido enviado para aprobación." :
-                            "Pedido guardado; contacta al administrador con el ID indicado.", Toast.LENGTH_LONG).show();
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    if (!currentToken.equals(token) || currentPage != screenPage) return;
-                    submit.setEnabled(true);
-                    feedback.setTextColor(Color.rgb(255, 137, 151));
-                    String failure = resellerOrderFailureMessage(e);
-                    feedback.setText(failure);
-                    Toast.makeText(this, failure, Toast.LENGTH_LONG).show();
-                });
-            }
-        }, "reseller-premium-order").start();
-    }
-
-    private String resellerOrderFailureMessage(Exception error) {
-        String detail = error == null || error.getMessage() == null ? "" : error.getMessage();
-        if (detail.contains("buyer_not_registered")) {
-            return "No encontramos esa cuenta. Pide al comprador que abra el bot y luego vuelve a intentar con su ID o @usuario.";
-        }
-        if (detail.contains("buyer_has_open_order")) {
-            return "Ese comprador ya tiene un pedido pendiente. Revisa o completa el pedido anterior antes de crear otro.";
-        }
-        if (detail.contains("buyer_username_ambiguous")) {
-            return "Ese @usuario no identifica una sola cuenta. Usa el ID numérico de Telegram del comprador.";
-        }
-        if (detail.contains("invalid_buyer_identifier") || detail.contains("invalid_reseller_order")) {
-            return "Revisa el ID o @usuario, el plan y el método de pago e inténtalo de nuevo.";
-        }
-        if (detail.contains("reseller_not_approved")) {
-            return "La cuenta de revendedor no está aprobada. Contacta al administrador.";
-        }
-        if (detail.contains("buyer_lookup_unavailable") || detail.contains("order_storage_unavailable")
-                || detail.contains("reseller_order_unavailable") || detail.contains("HTTP 5")) {
-            return "El servicio no pudo guardar el pedido ahora. Espera un momento y vuelve a intentarlo.";
-        }
-        if (detail.contains("idempotency_conflict")) {
-            return "La solicitud cambió durante el envío. Revisa los datos y vuelve a enviarla.";
-        }
-        if (detail.contains("HTTP 401")) {
-            return "La sesión del bot venció. Vuelve a vincular la aplicación e inténtalo de nuevo.";
-        }
-        return "No se pudo crear el pedido. Comprueba tu conexión y los datos del comprador.";
     }
 
     private void renderStoreCatalog(LinearLayout page, TextView balanceText, TextView balanceDetails,
@@ -4022,8 +3575,6 @@ public final class MainActivity extends ComponentActivity {
                 () -> showDashboard("all", true), 1f);
         addTextTab(tabs, "Descargas", "completed".equals(dashboardFilter),
                 () -> showDashboard("completed", true), 1f);
-        addTextTab(tabs, "Tienda", false,
-                () -> showStoreStep(true), 1f);
         return tabs;
     }
 
@@ -5470,10 +5021,8 @@ public final class MainActivity extends ComponentActivity {
 
         addDrawerSectionHeader(rows, "Planes Premium");
         addDrawerRow(rows, null, "", "Planes y ofertas", "Ver opciones y precios", () -> showPlansStep(true));
-        addDrawerSectionHeader(rows, "Tienda del administrador");
-        if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Tienda", "Publicaciones del administrador", () -> showStoreStep(true));
+        addDrawerSectionHeader(rows, "Referidos");
         if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Enlace de referidos", "Copiar o compartir tu enlace", this::showReferralLink);
-        if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Programa de revendedores", "Solicitar acceso y vender planes Premium", () -> showResellerProgram(true));
         addDrawerSectionHeader(rows, "Archivos y descargas");
         addDrawerRow(rows, null, "", "Archivos de ToDus", "Entregas del bot", () -> showDashboard("all", true));
         addDrawerRow(rows, null, "", "Descargas", "Archivos guardados en el teléfono", () -> showDashboard("completed", true));
@@ -8283,7 +7832,8 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void addProgress(LinearLayout page, int activeStep) {
-        TextView stepLabel = text("PASO " + Math.max(1, activeStep) + " DE 2", 10, true);
+        int visibleStep = Math.max(1, Math.min(2, activeStep));
+        TextView stepLabel = text("PASO " + visibleStep + " DE 2", 10, true);
         stepLabel.setTextColor(Color.rgb(242, 30, 58));
         stepLabel.setLetterSpacing(0.08f);
         page.addView(stepLabel, margin(0, 2, 0, 7));
@@ -9266,7 +8816,7 @@ public final class MainActivity extends ComponentActivity {
             else if (planDaysRemaining >= 0) label += " · quedan " + planDaysRemaining + " días";
             return label;
         }
-        if ("free".equals(activePlan) && freeQuotaLimitBytes > 0) return "Plan Gratis · 600 MB cada 24 horas";
+        if ("free".equals(activePlan) && freeQuotaLimitBytes > 0) return "Plan Gratis · 250 MB cada 24 horas";
         return token == null || token.isEmpty()
                 ? "Vincula tu cuenta para sincronizar el plan activado por el bot."
                 : "Plan actual: Gratis · se actualizará automáticamente si activan Premium.";
@@ -9310,7 +8860,7 @@ public final class MainActivity extends ComponentActivity {
             quotaUsageBox.setTag(freePlan);
             quotaUsageBox.setMinimumHeight(0);
             quotaProgressBar = null;
-            String titleText = freePlan ? "CONSUMO DE DATOS · 600 MB / 24 H" : "DATOS USADOS · PREMIUM ILIMITADO";
+            String titleText = freePlan ? "CONSUMO DE DATOS · 250 MB / 24 H" : "DATOS USADOS · PREMIUM ILIMITADO";
             TextView title = text(titleText, 10, true);
             title.setTextColor(premiumActive ? Color.rgb(242, 198, 106) : accentColor());
             quotaUsageBox.addView(title);

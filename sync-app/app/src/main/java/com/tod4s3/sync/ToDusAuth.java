@@ -4,10 +4,16 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.CookieManager;
+import java.net.CookiePolicy;
+import java.net.URI;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -16,6 +22,8 @@ final class ToDusAuth {
     private static final String AUTH_BASE = "https://auth.todus.cu/v2/auth/";
     private static final String AUTH_VERSION_NAME = "2.1.2";
     private static final String AUTH_VERSION_CODE = "30102";
+    private static final CookieManager AUTH_COOKIES = new CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER);
+    private static final Object AUTH_COOKIE_LOCK = new Object();
     private static final String ALPHANUMERIC = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Pattern JWT_PATTERN = Pattern.compile("eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+");
@@ -39,6 +47,9 @@ final class ToDusAuth {
 
     static String requestPin(String phoneInput) throws Exception {
         String phone = normalizePhone(phoneInput);
+        synchronized (AUTH_COOKIE_LOCK) {
+            AUTH_COOKIES.getCookieStore().removeAll();
+        }
         ByteArrayOutputStream payload = new ByteArrayOutputStream();
         writeStringField(payload, 1, phone);
         writeStringField(payload, 2, randomToken(150));
@@ -71,8 +82,7 @@ final class ToDusAuth {
         ByteArrayOutputStream payload = new ByteArrayOutputStream();
         writeStringField(payload, 1, phone);
         writeStringField(payload, 2, password);
-        writeStringField(payload, 3, randomToken(150));
-        writeStringField(payload, 4, AUTH_VERSION_CODE);
+        writeStringField(payload, 3, AUTH_VERSION_CODE);
         byte[] response = post("token", payload.toByteArray());
         String raw = new String(response, StandardCharsets.UTF_8).trim();
 
@@ -106,6 +116,8 @@ final class ToDusAuth {
         String latin = new String(response, StandardCharsets.ISO_8859_1);
         Matcher json = JSON_SESSION_PATTERN.matcher(latin);
         if (json.find() && isSessionPassword(json.group(1))) return json.group(1);
+        String registerPassword = findRegisterPassword(response);
+        if (!registerPassword.isEmpty()) return registerPassword;
         Matcher hexPassword = PASSWORD_PATTERN.matcher(latin);
         if (hexPassword.find() && isSessionPassword(hexPassword.group())) return hexPassword.group();
         for (int i = 0; i < response.length; i++) {
@@ -128,6 +140,33 @@ final class ToDusAuth {
             if (isSessionPassword(printable)) return printable;
         }
         throw new IOException("No se pudo interpretar la clave de sesión que devolvió ToDus.");
+    }
+
+    private static String findRegisterPassword(byte[] response) {
+        int offset = 0;
+        while (offset < response.length) {
+            int tag = readVarint(response, offset);
+            int tagBytes = varintSize(response, offset);
+            if (tag <= 0 || tagBytes == 0) return "";
+            offset += tagBytes;
+            int fieldNumber = tag >>> 3;
+            int wireType = tag & 7;
+            if (wireType == 2) {
+                int length = readVarint(response, offset);
+                int lengthBytes = varintSize(response, offset);
+                if (length < 0 || lengthBytes == 0) return "";
+                offset += lengthBytes;
+                if (length > response.length - offset) return "";
+                String candidate = printableTrim(response, offset, length);
+                if (fieldNumber == 1) return isSessionPassword(candidate) ? candidate : "";
+                offset += length;
+                continue;
+            }
+            int skipped = skipWireValue(response, offset, wireType);
+            if (skipped < 0) return "";
+            offset = skipped;
+        }
+        return "";
     }
 
     private static String findLengthDelimitedPassword(byte[] response) {
@@ -205,7 +244,9 @@ final class ToDusAuth {
     }
 
     private static byte[] post(String endpoint, byte[] payload) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(AUTH_BASE + endpoint).openConnection();
+        URL url = new URL(AUTH_BASE + endpoint);
+        URI uri = url.toURI();
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setRequestMethod("POST");
         connection.setConnectTimeout(12_000);
         connection.setReadTimeout(18_000);
@@ -213,12 +254,27 @@ final class ToDusAuth {
         connection.setRequestProperty("User-Agent", "ToDus " + AUTH_VERSION_NAME + " Auth");
         connection.setRequestProperty("Content-Type", "application/x-protobuf");
         connection.setRequestProperty("Accept", "*/*");
+        synchronized (AUTH_COOKIE_LOCK) {
+            Map<String, List<String>> cookieHeaders = AUTH_COOKIES.get(uri, Collections.emptyMap());
+            for (Map.Entry<String, List<String>> header : cookieHeaders.entrySet()) {
+                StringBuilder value = new StringBuilder();
+                for (String item : header.getValue()) {
+                    if (item == null || item.isEmpty()) continue;
+                    if (value.length() > 0) value.append("; ");
+                    value.append(item);
+                }
+                if (value.length() > 0) connection.setRequestProperty(header.getKey(), value.toString());
+            }
+        }
         connection.setFixedLengthStreamingMode(payload.length);
         try {
             try (OutputStream out = connection.getOutputStream()) {
                 out.write(payload);
             }
             int status = connection.getResponseCode();
+            synchronized (AUTH_COOKIE_LOCK) {
+                AUTH_COOKIES.put(uri, connection.getHeaderFields());
+            }
             InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
             byte[] body = stream == null ? new byte[0] : readAll(stream);
             if (status == 404 && "users.register".equals(endpoint)) {

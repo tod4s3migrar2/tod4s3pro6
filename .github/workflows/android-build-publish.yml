@@ -1,16 +1,16 @@
-name: Build and publish Android APK
+name: Build Android APK artifact only
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out repository
+      - name: Check out selected build branch
         uses: actions/checkout@v4
 
       - name: Set up Java
@@ -25,11 +25,11 @@ jobs:
       - name: Install Android build tools
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Build signed APK with the existing debug key
+      - name: Build signed APK with the repository debug key
         working-directory: sync-app
         run: ./gradlew --no-daemon :app:assembleDebug
 
-      - name: Verify signature, replace old APKs, and write update manifest
+      - name: Verify package, version, and preserved certificate
         shell: bash
         run: |
           set -euo pipefail
@@ -37,71 +37,40 @@ jobs:
           apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           built_apk="sync-app/app/build/outputs/apk/debug/app-debug.apk"
           info="$("$aapt" dump badging "$built_apk" | head -n 1)"
-          read -r version_code version_name < <(python3 - "$info" <<'PY'
-          import re,sys
-          line=sys.argv[1]
-          code=re.search(r"versionCode='(\d+)'", line)
-          name=re.search(r"versionName='([^']+)'", line)
-          if not code or not name:
-              raise SystemExit("Could not read APK version metadata")
-          print(code.group(1), name.group(1))
+          python3 - "$info" <<'PY'
+          import re, sys
+          info = sys.argv[1]
+          expected = {
+              "package": "com.tod4s3.sync",
+              "versionCode": "185",
+              "versionName": "1.9.9",
+          }
+          patterns = {
+              "package": r"name='([^']+)'",
+              "versionCode": r"versionCode='([^']+)'",
+              "versionName": r"versionName='([^']+)'",
+          }
+          actual = {}
+          for key, pattern in patterns.items():
+              match = re.search(pattern, info)
+              actual[key] = match.group(1) if match else None
+          if actual != expected:
+              raise SystemExit(f"APK metadata mismatch: {actual}")
           PY
-          )
-          apk_file="Tod4S3-Sync-v${version_name}-signed.apk"
-          cp "$built_apk" "$apk_file"
-          "$apksigner" verify --verbose "$apk_file"
-
-          expected_cert="$(keytool -list -v -keystore debug -storepass android -alias androiddebugkey 2>/dev/null | sed -n 's/.*SHA256: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-          actual_cert="$("$apksigner" verify --print-certs "$apk_file" | sed -n 's/.*SHA-256 digest: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-          if [[ -z "$expected_cert" || "$expected_cert" != "$actual_cert" ]]; then
-            echo "APK signing certificate does not match the repository debug key." >&2
+          "$apksigner" verify --verbose "$built_apk"
+          cert="$("$apksigner" verify --print-certs "$built_apk" | sed -n 's/.*SHA-256 digest: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          expected_cert="12db237f90999d593a1b06ba81048332f28585f47d50e53bf9734051bc7d9d0f"
+          if [[ "$cert" != "$expected_cert" ]]; then
+            echo "APK certificate does not match the preserved signing key." >&2
             exit 1
           fi
+          cp "$built_apk" Tod4S3-Sync-v1.9.9-build.apk
+          sha256sum Tod4S3-Sync-v1.9.9-build.apk
 
-          for candidate in ./*.apk; do
-            [[ -f "$candidate" ]] || continue
-            [[ "$candidate" == "$apk_file" ]] && continue
-            package_name="$("$aapt" dump badging "$candidate" 2>/dev/null | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" | head -n 1 || true)"
-            [[ "$package_name" == "com.tod4s3.sync" ]] || continue
-            previous_cert="$("$apksigner" verify --print-certs "$candidate" | sed -n 's/.*SHA-256 digest: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-            if [[ -z "$previous_cert" || "$previous_cert" != "$expected_cert" ]]; then
-              echo "The new APK would not update the currently published app because its signing certificate differs." >&2
-              exit 1
-            fi
-          done
-
-          digest="$(sha256sum "$apk_file" | awk '{print $1}')"
-
-          for candidate in ./*.apk; do
-            [[ -f "$candidate" ]] || continue
-            [[ "${candidate#./}" == "$apk_file" ]] && continue
-            package_name="$("$aapt" dump badging "$candidate" 2>/dev/null | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" | head -n 1 || true)"
-            if [[ "$package_name" == "com.tod4s3.sync" ]]; then
-              rm -f -- "$candidate"
-            fi
-          done
-
-          python3 - "$GITHUB_REPOSITORY" "$version_code" "$version_name" "$digest" "$apk_file" <<'PY'
-          import json,sys
-          repository,code,name,digest,apk_file=sys.argv[1:]
-          manifest={
-              "version_code":int(code),
-              "version_name":name,
-              "manifest_url":"https://tod4s3pro6-production-6bad28b2.up.railway.app/android-update.json",
-              "apk_url":f"https://raw.githubusercontent.com/{repository}/main/{apk_file}",
-              "sha256":digest,
-          }
-          with open("web/android-update.json","w",encoding="utf-8") as f:
-              json.dump(manifest,f,ensure_ascii=False,indent=2)
-              f.write("\n")
-          PY
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A -- 'Tod4S3-Sync-v*.apk' web/android-update.json
-          if git diff --cached --quiet; then
-            echo "APK and update manifest are already current."
-          else
-            git commit -m "Publish Tod4S3 Sync APK v${version_name}"
-            git push
-          fi
+      - name: Upload temporary build artifact only
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tod4S3-Sync-v1.9.9-build-only
+          path: Tod4S3-Sync-v1.9.9-build.apk
+          if-no-files-found: error
+          retention-days: 14

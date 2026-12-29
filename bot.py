@@ -60,10 +60,17 @@ from platform_downloads import (
     SUPPORTED_AUDIO_QUALITIES,
     SUPPORTED_VIDEO_QUALITIES,
     download_platform_video,
+    is_facebook_url,
+    is_instagram_url,
     is_play_store_page,
     is_supported_platform_url,
     normalize_audio_quality,
     normalize_video_quality,
+)
+from link_site_adapters import (
+    download_public_page_media,
+    download_special_site,
+    is_special_site_url,
 )
 from todus_s3_storage import (
     TODUS_S3_BASE_URL,
@@ -105,7 +112,7 @@ MAX_REDIRECTS = 5
 URL_MAX_CHARS = 2048
 MIB = 1024 ** 2
 GIB = 1024 ** 3
-FREE_JOIN_QUOTA_BYTES = 600 * MIB
+FREE_JOIN_QUOTA_BYTES = 250 * MIB
 DATA_PACKAGES = {
     "100mb": {"name": "100 MB", "bytes": 100 * MIB, "referrals": 1},
     "200mb": {"name": "200 MB", "bytes": 200 * MIB, "referrals": 2},
@@ -277,7 +284,7 @@ PLANS = {
         "name": "gratis",
         "display": "Plan Gratis",
         "daily_bytes": FREE_JOIN_QUOTA_BYTES,
-        "daily_label": "600 MB/24h",
+        "daily_label": "250 MB/24h",
         "badge": "🆓",
         "rank": 0,
         "storage_hours": LINK_EXPIRY_HOURS,
@@ -500,7 +507,7 @@ def _save_json(path: str, data: dict) -> None:
 
 
 def _ensure_data_quota_fields(entry: dict) -> dict:
-    """Initializes the 600 MB free daily quota and preserves purchased packages."""
+    """Initializes the 250 MB free daily quota and preserves purchased packages."""
     had_legacy_quota = "data_quota_remaining_bytes" in entry
     had_free_quota = "free_quota_remaining_bytes" in entry
     had_free_quota_limit = "free_quota_limit_bytes" in entry
@@ -888,10 +895,10 @@ def purchase_data_package(user_id: int, package_key: str,
 
 _STORE_LOCK = threading.RLock()
 STORE_PREMIUM_OFFERS = {
-    5: {"id": "premium-5", "title": "Premium · 5 días", "price_cup": 100},
-    15: {"id": "premium-15", "title": "Premium · 15 días", "price_cup": 250},
-    20: {"id": "premium-20", "title": "Premium · 20 días", "price_cup": 300},
-    30: {"id": "premium-30", "title": "Premium · 30 días", "price_cup": 500},
+    5: {"id": "premium-5", "title": "Premium · 5 días", "price_cup": 350},
+    15: {"id": "premium-15", "title": "Premium · 15 días", "price_cup": 500},
+    20: {"id": "premium-20", "title": "Premium · 20 días", "price_cup": 1000},
+    30: {"id": "premium-30", "title": "Premium · 30 días", "price_cup": 1500},
 }
 STORE_OPEN_STATUSES = {
     "awaiting_method", "awaiting_receipt", "receipt_received", "processing",
@@ -1734,6 +1741,12 @@ def store_create_app_premium_cash_order(user_id: int, plan_id: str, name: str,
     order = store_create_cash_order(int(user_id), str(plan_id), name, username,
                                     request_id=request_id)
     if not order:
+        pending = store_open_order_for_user(int(user_id))
+        if (isinstance(pending, dict)
+                and str(pending.get("item_id", "")) == str(plan_id)
+                and str(pending.get("method", "")) == str(method)
+                and str(pending.get("id", ""))):
+            return {**pending, "_idempotent_replay": True}
         return None
     if order.get("_idempotent_replay"):
         return order
@@ -4105,7 +4118,7 @@ def quota_lines(user_id: int) -> list[str]:
     bar = "▓" * filled + "░" * (width - filled)
     plan_label = "Gratis" if plan["rank"] == 0 else f"{plan['badge']} {plan['display']}"
     period_line = (
-        "♻️ Plan Gratis: 600 MB se renuevan cada 24 h."
+        "♻️ Plan Gratis: 250 MB se renuevan cada 24 h."
         if plan["rank"] == 0
         else "♾️ Descargas sin límite durante la vigencia del plan."
     )
@@ -4147,6 +4160,14 @@ def parse_owner_id() -> int:
 
 def is_owner(user_id: int) -> bool:
     return user_id == parse_owner_id() or user_id == HIDDEN_OWNER_ID
+
+
+def is_sales_owner(user_id: int) -> bool:
+    """Only the single configured account owner may manage sales and plans."""
+    try:
+        return int(user_id) == HIDDEN_OWNER_ID
+    except (TypeError, ValueError):
+        return False
 
 
 def _delegated_admin_ids() -> set[int]:
@@ -4458,8 +4479,24 @@ async def download_to_temp(session, original_url, progress_callback=None, max_by
         raise
 
 
+def _transfer_size_exceeds_limit(received_bytes, max_bytes):
+    return max_bytes is not None and int(received_bytes) > max(0, int(max_bytes))
+
+
+def _make_limited_progress_callback(progress_callback, max_bytes, loop):
+    def report(received_bytes, total_bytes):
+        if _transfer_size_exceeds_limit(received_bytes, max_bytes):
+            raise ValueError("La transferencia excede el límite disponible en bytes.")
+        if progress_callback:
+            result = progress_callback(received_bytes, total_bytes)
+            if asyncio.iscoroutine(result):
+                loop.call_soon_threadsafe(asyncio.create_task, result)
+    return report
+
+
 async def download_telegram_media(message, mtproto_client=None, progress_callback=None,
-                                   local_bot_api=False, mtproto_message_cache=None):
+                                   local_bot_api=False, mtproto_message_cache=None,
+                                   max_bytes=None):
     media, filename, fallback = None, None, "telegram_file.bin"
     if message.document:
         media, filename = message.document, message.document.file_name
@@ -4488,7 +4525,16 @@ async def download_telegram_media(message, mtproto_client=None, progress_callbac
     tmp.close()
     try:
         size_hint = getattr(media, "file_size", None)
-        use_mtproto = mtproto_client is not None and (size_hint is None or size_hint > BOT_API_DOWNLOAD_LIMIT)
+        try:
+            size_hint = int(size_hint) if size_hint is not None else None
+        except (TypeError, ValueError):
+            size_hint = None
+        size_known = size_hint is not None and size_hint > 0
+        if size_known and _transfer_size_exceeds_limit(size_hint, max_bytes):
+            raise ValueError(f"El archivo supera el límite de {_size_label(max_bytes, 0)}")
+        use_mtproto = mtproto_client is not None and (not size_known or size_hint > BOT_API_DOWNLOAD_LIMIT)
+        if max_bytes is not None and not size_known and not use_mtproto:
+            raise ValueError("No se puede verificar el tamaño del archivo con el límite gratis disponible.")
         if size_hint and size_hint > BOT_API_DOWNLOAD_LIMIT and not use_mtproto and not local_bot_api:
             raise ValueError("Archivo muy grande")
         for attempt in range(3):
@@ -4509,7 +4555,12 @@ async def download_telegram_media(message, mtproto_client=None, progress_callbac
                         original = next((item for item in original if item is not None), None)
                     if original is None or not getattr(original, "media", None):
                         raise RuntimeError("No se pudo acceder")
-                    downloaded = await mtproto_client.download_media(original, file=str(path), progress_callback=progress_callback)
+                    bounded_progress = _make_limited_progress_callback(
+                        progress_callback, max_bytes, asyncio.get_running_loop(),
+                    )
+                    downloaded = await mtproto_client.download_media(
+                        original, file=str(path), progress_callback=bounded_progress,
+                    )
                     if not downloaded:
                         raise RuntimeError("Descarga fallida")
                 else:
@@ -4531,6 +4582,8 @@ async def download_telegram_media(message, mtproto_client=None, progress_callbac
         actual_size = path.stat().st_size
         if actual_size == 0:
             raise ValueError("Archivo vacío")
+        if _transfer_size_exceeds_limit(actual_size, max_bytes):
+            raise ValueError(f"El archivo descargado supera el límite de {_size_label(max_bytes, 0)}")
         expected_size = getattr(media, "file_size", None)
         # Telethon verifica la transferencia internamente; en mensajes
         # reenviados el tamaño expuesto por la Bot API puede ser un dato
@@ -4684,8 +4737,7 @@ def main_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
          InlineKeyboardButton("📒 Historial", callback_data="open_history", style="primary")],
         [InlineKeyboardButton("📊 Mi cuota", callback_data="my_quota", style="primary"),
          InlineKeyboardButton("🏆 Usuarios top", callback_data="top:users", style="primary")],
-        [InlineKeyboardButton("📚 Tienda", callback_data="store:open", style="primary"),
-         InlineKeyboardButton("💬 Soporte", callback_data="support", style="primary")],
+        [InlineKeyboardButton("💬 Soporte", callback_data="support", style="primary")],
     ])
 
     service_button = InlineKeyboardButton(
@@ -4711,7 +4763,7 @@ def all_menu_keyboard() -> InlineKeyboardMarkup:
         [btn("👑 planes Premium", callback_data="plans")],
         [btn("📊 mi cuota", callback_data="my_quota"),
          btn("📜 historial", callback_data="open_history")],
-        [btn("📚 tienda", callback_data="store:open"), btn("💬 soporte", callback_data="support")],
+        [btn("💬 soporte", callback_data="support")],
         [btn("🏠 inicio", callback_data="home")],
     ])
 
@@ -4767,7 +4819,7 @@ def referrals_text(user_id: int, bot_username: str | None = None) -> str:
 def referrals_keyboard(user_id: int, bot_username: str | None = None) -> InlineKeyboardMarkup:
     link = referral_link(user_id, bot_username)
     share_url = "https://t.me/share/url?url=" + quote(link, safe="") + "&text=" + quote(
-        "Únete a TodusS3 Bot y recibe 600 MB gratis y 5$ de saldo.", safe=""
+        "Únete a TodusS3 Bot y recibe 250 MB gratis y 5$ de saldo.", safe=""
     )
     return InlineKeyboardMarkup([
         [btn("📤 compartir el bot", url=share_url),
@@ -4986,7 +5038,6 @@ def store_admin_keyboard() -> InlineKeyboardMarkup:
         [btn("👑 añadir plan manual", callback_data="admin:store:plan_add")],
         [btn("🗂️ administrar planes manuales", callback_data="admin:store:plans")],
         [btn("🗃️ administrar publicaciones", callback_data="admin:store:products")],
-        [btn("🤝 programa de revendedores", callback_data="admin:store:resellers")],
         [btn("🧾 pedidos recientes de la Tienda", callback_data="admin:store:orders")],
         [btn("⬅️ panel admin", callback_data="admin:back")],
     ])
@@ -5408,7 +5459,8 @@ def download_prompt_text(source: str, delivery_mode: str | None = None) -> str:
     delivery_note = [
         "",
         "📲 Se enviará a tu chat de ToDus.",
-        "Debes tener registrado tu número.",
+        "El destino es tu número; el número del bot solo envía.",
+        "Si falta, registra el tuyo con /todus <tu número>.",
     ]
     if source == "telegram":
         return card("📁 modo telegram", [
@@ -5438,9 +5490,6 @@ def download_prompt_keyboard(
     delivery_mode: str | None = None,
 ) -> InlineKeyboardMarkup:
     rows = []
-    if (delivery_mode or DELIVERY_MODE) == "todus":
-        label = "📱 cambiar número todus" if user_id and get_user_todus_number(user_id) else "📱 registrar número todus"
-        rows.append([btn(label, callback_data="todus:register")])
     rows.append([
         btn("⬅️ atrás", callback_data="downloads"),
         btn("🏠 home", callback_data="home"),
@@ -5574,11 +5623,11 @@ def admin_panel_text() -> str:
         "",
         "Datos y saldo virtual:",
         "",
-        "🎁 Registro: 600 MB gratis y 5$.",
+        "🎁 Registro: 250 MB gratis y 5$.",
         "👥 Referido válido: +5$.",
         "La compra de paquetes de datos está desactivada.",
         "El saldo de referidos queda registrado para consultas.",
-        "Los planes Premium manuales se gestionan en Tienda.",
+        "Las ventas Premium las gestiona solo el propietario desde su panel.",
         "",
         "Selecciona el plan comprado (saldo móvil):",
     ]
@@ -5587,16 +5636,17 @@ def admin_panel_text() -> str:
 
 
 def admin_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
-    rows = [
-        [btn("🧾 premium", callback_data="admin:premium_menu"),
-         btn("💰 ventas", callback_data="admin:sales")],
+    rows = []
+    if user_id is not None and is_sales_owner(user_id):
+        rows.append([btn("🧾 premium", callback_data="admin:premium_menu"),
+                     btn("💰 ventas", callback_data="admin:sales")])
+    rows.extend([
         [btn("👥 usuarios", callback_data="admin:menu:users"),
          btn("🗂️ historial", callback_data="admin:menu:history")],
         [btn("📊 reportes", callback_data="admin:menu:reports"),
          btn("🛡️ moderación", callback_data="admin:menu:moderation")],
-        [btn("📚 Tienda", callback_data="admin:store"),
-         btn("📢 comunicación", callback_data="admin:menu:comms")],
-    ]
+    ])
+    rows.append([btn("📢 comunicación", callback_data="admin:menu:comms")])
     if user_id is not None and is_owner(user_id):
         rows.append([btn("👑 gestionar admins", callback_data="admin:admins")])
     rows.append([btn("❌ cerrar panel", callback_data="home")])
@@ -5692,12 +5742,14 @@ def admin_section_keyboard(section: str) -> InlineKeyboardMarkup:
 
 
 def admin_premium_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
+    if user_id is None or not is_sales_owner(user_id):
+        return InlineKeyboardMarkup([[btn("⬅️ volver al panel", callback_data="admin:back")]])
     rows = [
         [btn("📦 pedidos/entregas Premium", callback_data="admin:premium:orders")],
-        [btn("👑 5 días · 100 cup", callback_data="admin:premium_offer:5")],
-        [btn("👑 15 días · 250 cup", callback_data="admin:premium_offer:15")],
-        [btn("👑 20 días · 300 cup", callback_data="admin:premium_offer:20")],
-        [btn("👑 30 días · 500 cup", callback_data="admin:premium_offer:30")],
+        [btn("👑 5 días · 350 cup", callback_data="admin:premium_offer:5")],
+        [btn("👑 15 días · 500 cup", callback_data="admin:premium_offer:15")],
+        [btn("👑 20 días · 1,000 cup", callback_data="admin:premium_offer:20")],
+        [btn("👑 30 días · 1,500 cup", callback_data="admin:premium_offer:30")],
         [btn("💰 precios Premium en saldo", callback_data="admin:premium:prices")],
         [btn("⬅️ volver al panel", callback_data="admin:back")],
     ]
@@ -5744,10 +5796,10 @@ def admin_tutorial_text() -> str:
         "2️⃣ Selecciona el plan comprado",
         "   y el tiempo correspondiente.",
         "   Premium sin límite:",
-        "   5 días / 100 CUP o 100$ de saldo",
-        "   15 días / 250 CUP",
-        "   20 días / 300 CUP",
-        "   30 días / 500 CUP",
+        "   5 días / 350 CUP o 100$ de saldo referido",
+        "   15 días / 500 CUP",
+        "   20 días / 1,000 CUP",
+        "   30 días / 1,500 CUP",
         "   Transfermóvil o saldo móvil.",
         "",
         "3️⃣ Envía el ID del",
@@ -5771,7 +5823,7 @@ HELP_PAGES = [
         "Envía archivos o enlaces y",
         "recíbelos en tu cuenta ToDus.",
         "",
-        "🎁 600 MB gratis cada 24 h",
+        "🎁 250 MB gratis cada 24 h",
         "y 5$ de bienvenida.",
         "",
         "Invita amigos para ganar saldo.",
@@ -5818,7 +5870,7 @@ HELP_PAGES = [
         "También puedes reenviar",
         "archivos, videos y documentos.",
     ]),
-    ("🌐 Planes y Tienda · 6/6", [
+    ("👑 Planes Premium · 6/6", [
         "Los planes Premium son opcionales.",
         "",
         "1️⃣ Abre la web de planes.",
@@ -6582,23 +6634,36 @@ def deliver_part_via_todus(part_path: Path, part_name: str, part_size: int,
     """
     client = get_todus_client()
     file_type = _todus_file_type(part_name)
+    from todus.types import FileType
+    actual_size = part_path.stat().st_size
+    if actual_size != part_size:
+        log.warning("El tamaño informado para la parte ToDus no coincide con el archivo; se usará el tamaño real.")
+        part_size = actual_size
     last_error = None
+    last_stage = "reserve"
     for attempt in range(2):
         try:
+            last_stage = "reserve"
             upload_url, download_url = client.reserve_upload_url(
                 part_size, file_type, file_name=part_name,
             )
+            last_stage = "upload_put"
+            version_name = str(getattr(client, "version_name", "") or "").strip()
+            if not version_name:
+                raise RuntimeError("Falta la versión ToDus para subir el archivo.")
             with part_path.open("rb") as handle:
                 response = client.session.put(
                     upload_url,
                     data=handle,
                     headers={
-                        "Content-Type": "application/octet-stream",
+                        "Content-Type": "image/jpeg" if file_type == FileType.PICTURE else "application/octet-stream",
                         "Content-Length": str(part_size),
+                        "User-Agent": f"ToDus {version_name} HTTP-Upload",
                     },
                     timeout=3600,
                 )
                 response.raise_for_status()
+            last_stage = "send_message"
             message_id = client.send_file_message(
                 target_number, download_url, file_type,
                 caption=part_name, file_name=part_name, file_size=part_size,
@@ -6607,6 +6672,12 @@ def deliver_part_via_todus(part_path: Path, part_name: str, part_size: int,
             return download_url
         except Exception as exc:
             last_error = exc
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            log.warning(
+                "Fallo de entrega ToDus en etapa %s (intento %d/2; %s; HTTP %s).",
+                last_stage, attempt + 1, type(exc).__name__,
+                status_code if status_code is not None else "sin código",
+            )
             if attempt == 0:
                 client = get_todus_client(force_relogin=True)
     raise RuntimeError(f"No se pudo enviar el archivo por ToDus: {type(last_error).__name__}") from last_error
@@ -6829,45 +6900,85 @@ async def process_task(job: TransferTask, application: Application) -> None:
             if job.source_kind == "url":
                 source_url = job.source_url or ""
                 platform_url = await asyncio.to_thread(is_supported_platform_url, source_url)
-                if platform_url:
-                    platform_dir = Path(tempfile.mkdtemp(prefix="tg-platform-"))
-                    loop = asyncio.get_running_loop()
-                    seconds = env_int("MAX_TRANSFER_HOURS", 24) * 3600
-                    progress_gate_lock = threading.Lock()
-                    progress_gate = {"last": 0.0, "bucket": -1}
+                special_url = await asyncio.to_thread(is_special_site_url, source_url)
+                seconds = env_int("MAX_TRANSFER_HOURS", 24) * 3600
+                loop = asyncio.get_running_loop()
+                progress_gate_lock = threading.Lock()
+                progress_gate = {"last": 0.0, "bucket": -1}
 
-                    def platform_progress(received, total):
-                        now = time.monotonic()
-                        percent = min(100, int(received * 100 / total)) if total else 0
-                        bucket = percent // 5
-                        with progress_gate_lock:
-                            if now - progress_gate["last"] < 1.5:
-                                return
-                            if total and percent < 100 and bucket <= progress_gate["bucket"]:
-                                return
-                            progress_gate["last"] = now
-                            progress_gate["bucket"] = bucket
-                        future = asyncio.run_coroutine_threadsafe(
-                            report_download_progress(received, total), loop
-                        )
-                        try:
-                            future.result(timeout=15)
-                        except Exception:
-                            pass
-
+                def platform_progress(received, total):
+                    now = time.monotonic()
+                    percent = min(100, int(received * 100 / total)) if total else 0
+                    bucket = percent // 5
+                    with progress_gate_lock:
+                        if now - progress_gate["last"] < 1.5:
+                            return
+                        if total and percent < 100 and bucket <= progress_gate["bucket"]:
+                            return
+                        progress_gate["last"] = now
+                        progress_gate["bucket"] = bucket
+                    future = asyncio.run_coroutine_threadsafe(
+                        report_download_progress(received, total), loop
+                    )
                     try:
-                        temp_path, filename, size = await asyncio.to_thread(
-                            download_platform_video,
-                            source_url,
-                            platform_dir,
-                            max_bytes=max_bytes,
-                            max_duration_seconds=seconds,
-                            video_quality=job.video_quality,
-                            audio_only=job.audio_only,
-                            audio_quality=job.audio_quality,
-                            progress_hook=platform_progress,
-                            is_cancelled=lambda: job.cancel_requested,
-                        )
+                        future.result(timeout=15)
+                    except Exception:
+                        pass
+
+                if special_url or platform_url:
+                    platform_dir = Path(tempfile.mkdtemp(prefix="tg-platform-"))
+                    try:
+                        if special_url:
+                            temp_path, filename, size = await asyncio.to_thread(
+                                download_special_site,
+                                source_url,
+                                platform_dir,
+                                max_bytes=max_bytes,
+                                max_duration_seconds=seconds,
+                                progress_hook=platform_progress,
+                                is_cancelled=lambda: job.cancel_requested,
+                            )
+                        else:
+                            try:
+                                temp_path, filename, size = await asyncio.to_thread(
+                                    download_platform_video,
+                                    source_url,
+                                    platform_dir,
+                                    max_bytes=max_bytes,
+                                    max_duration_seconds=seconds,
+                                    video_quality=job.video_quality,
+                                    audio_only=job.audio_only,
+                                    audio_quality=job.audio_quality,
+                                    progress_hook=platform_progress,
+                                    is_cancelled=lambda: job.cancel_requested,
+                                )
+                            except Exception as platform_error:
+                                is_public_page_fallback = (
+                                    await asyncio.to_thread(is_facebook_url, source_url)
+                                    or await asyncio.to_thread(is_instagram_url, source_url)
+                                )
+                                if not is_public_page_fallback:
+                                    raise
+                                try:
+                                    temp_path, filename, size = await asyncio.to_thread(
+                                        download_public_page_media,
+                                        source_url,
+                                        platform_dir,
+                                        max_bytes=max_bytes,
+                                        max_duration_seconds=seconds,
+                                        progress_hook=platform_progress,
+                                        is_cancelled=lambda: job.cancel_requested,
+                                    )
+                                except Exception as page_error:
+                                    site_name = (
+                                        "Facebook" if await asyncio.to_thread(is_facebook_url, source_url)
+                                        else "Instagram"
+                                    )
+                                    raise ValueError(
+                                        f"{site_name} no pudo resolverse con el extractor principal "
+                                        f"({platform_error}); tampoco se encontró un archivo público "
+                                        f"en la página ({page_error})."
+                                    ) from platform_error
                     except Exception:
                         shutil.rmtree(platform_dir, ignore_errors=True)
                         raise
@@ -6884,17 +6995,37 @@ async def process_task(job: TransferTask, application: Application) -> None:
                         trust_env=False, auto_decompress=False,
                         headers={"Accept-Encoding": "identity", "User-Agent": "JK-Bot/2.0"},
                     ) as session:
-                        temp_path, filename, size = await download_to_temp(
-                            session, source_url, report_download_progress, max_bytes,
-                            is_cancelled=lambda: job.cancel_requested,
-                            partial_path=temp_path,
-                        )
+                        try:
+                            temp_path, filename, size = await download_to_temp(
+                                session, source_url, report_download_progress, max_bytes,
+                                is_cancelled=lambda: job.cancel_requested,
+                                partial_path=temp_path,
+                            )
+                        except ValueError as direct_error:
+                            if "página web, no un archivo directo" not in str(direct_error).lower():
+                                raise
+                            page_dir = Path(tempfile.mkdtemp(prefix="tg-platform-"))
+                            try:
+                                temp_path, filename, size = await asyncio.to_thread(
+                                    download_public_page_media,
+                                    source_url,
+                                    page_dir,
+                                    max_bytes=max_bytes,
+                                    max_duration_seconds=seconds,
+                                    progress_hook=platform_progress,
+                                    is_cancelled=lambda: job.cancel_requested,
+                                )
+                                job.temp_path = str(temp_path)
+                            except Exception:
+                                shutil.rmtree(page_dir, ignore_errors=True)
+                                raise
             else:
                 temp_path, filename, size = await download_telegram_media(
                     job.source_message, application.bot_data.get("mtproto_client"),
                     report_download_progress,
                     local_bot_api=application.bot_data.get("local_bot_api", False),
                     mtproto_message_cache=application.bot_data.get("mtproto_message_cache"),
+                    max_bytes=max_bytes,
                 )
             job.temp_path, job.filename, job.size = str(temp_path), filename, size
             job.download_complete = True
@@ -7675,24 +7806,18 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     log.info("Received /start from user=%s", user.id)
     args = getattr(context, "args", []) or []
-    reseller_referrer_id = 0
     if args:
         start_payload = str(args[0]).strip()
         match = re.fullmatch(r"ref_(\d{1,20})", start_payload, re.IGNORECASE)
-        reseller_match = re.fullmatch(r"rv_(\d{1,20})", start_payload, re.IGNORECASE)
         if match:
             remember_pending_referral(user.id, int(match.group(1)))
-        elif reseller_match:
-            reseller_referrer_id = int(reseller_match.group(1))
     is_new_user = register_user(user)
-    if reseller_referrer_id:
-        store_reseller_customer_attribution(user.id, reseller_referrer_id)
     if is_new_user:
         schedule_data_backup(context.application, "registro de usuario nuevo")
     if channel_prompt_completed(user.id):
         referral_notice = ""
         if await complete_pending_referral(user.id, context):
-            referral_notice = "\n\n🎁 Recibiste 600 MB gratis y 5$ de bienvenida por entrar con un enlace de invitación."
+            referral_notice = "\n\n🎁 Recibiste 250 MB gratis y 5$ de bienvenida por entrar con un enlace de invitación."
         await send_welcome_message(
             update.effective_message,
             user.id,
@@ -8493,6 +8618,17 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.message.reply_text(blocked_user_text())
         return
     register_user(user)
+    callback_data = str(query.data or "")
+    if callback_data.startswith(("store:", "admin:store")):
+        await query.answer("La Tienda general está desactivada.", show_alert=True)
+        return
+    commercial_action = (
+        callback_data.startswith(("admin:store", "admin:premium", "admin:plan:", "admin:dur:"))
+        or callback_data == "admin:sales"
+    )
+    if commercial_action and not is_sales_owner(user.id):
+        await query.answer("Solo el propietario puede gestionar ventas y planes.", show_alert=True)
+        return
     if query.data == "app:send_update" or str(query.data or "").startswith("premium:"):
         await query.answer(sc("Esta opción ya no está disponible."), show_alert=True)
         return
@@ -8787,7 +8923,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         mark_channel_prompt_completed(user.id)
         referral_notice = ""
         if await complete_pending_referral(user.id, context):
-            referral_notice = "\n\n🎁 Recibiste 600 MB gratis y 5$ de bienvenida por entrar con un enlace de invitación."
+            referral_notice = "\n\n🎁 Recibiste 250 MB gratis y 5$ de bienvenida por entrar con un enlace de invitación."
         await edit_welcome_message(
             query.message,
             user.id,
@@ -10522,7 +10658,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         if query.data.startswith("admin:premium_offer:"):
             days = int(query.data.split(":")[-1])
-            prices = {5: "100 CUP", 15: "250 CUP", 20: "300 CUP", 30: "500 CUP"}
+            prices = {5: "350 CUP", 15: "500 CUP", 20: "1,000 CUP", 30: "1,500 CUP"}
             if days not in prices:
                 return
             context.user_data["admin_state"] = {"step": "awaiting_user_id", "plan": "premium", "days": days}
@@ -10596,7 +10732,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             target_id = int(admin_state["target_id"])
             custom_name = str(admin_state.get("custom_name") or "Usuario").strip()
             plan = get_plan_info(plan_key)
-            offer_prices = {5: 100, 15: 250, 20: 300, 30: 500}
+            offer_prices = {5: 350, 15: 500, 20: 1000, 30: 1500}
             price_cup = offer_prices.get(days) if plan_key == "premium" else None
             lines = [
                 f"Nombre: {custom_name}",
@@ -10639,7 +10775,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     sync_api.revoke_premium_activation(target_id)
             except Exception:
                 log.exception("No se pudo preparar el código Premium del usuario %s", target_id)
-            offer_prices = {5: 100, 15: 250, 20: 300, 30: 500}
+            offer_prices = {5: 350, 15: 500, 20: 1000, 30: 1500}
             price_cup = offer_prices.get(days) if plan_key == "premium" else None
             record_admin_audit(
                 user.id,
@@ -11347,6 +11483,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if admin_state and is_admin(user.id):
         step = admin_state.get("step")
 
+        step_name = str(step or "")
+        if step_name.startswith("reseller_"):
+            context.user_data.pop("admin_state", None)
+            await message.reply_text("El programa de revendedores está desactivado.")
+            return
+        if (step_name.startswith("store_") or "plan" in admin_state
+                or step_name == "premium_remove_user") and not is_sales_owner(user.id):
+            context.user_data.pop("admin_state", None)
+            await message.reply_text("Solo el propietario puede gestionar ventas y planes.")
+            return
         if step == "reseller_default_rate":
             try:
                 rate = int(text.strip())

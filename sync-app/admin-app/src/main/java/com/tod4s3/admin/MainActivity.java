@@ -46,7 +46,7 @@ import java.util.concurrent.Executors;
 import javax.net.ssl.HttpsURLConnection;
 
 public final class MainActivity extends Activity {
-    private static final String API_BASE = "https://tod4s3pro6-production-6bad28b2.up.railway.app";
+    private static final String API_BASE = "https://server6.ltmdkz.space:9444";
     private static final String PREFS = "tod4s3_admin_private";
     private static final String PREF_TOKEN = "admin_token";
     private static final String PREF_DEVICE = "installation_id";

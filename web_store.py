@@ -1266,6 +1266,12 @@ class StoreHandler(SimpleHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         parsed = urlsplit(unquote(self.path))
         path = parsed.path
+        if path == "/api/app/reseller" or path.startswith("/api/app/reseller/"):
+            self._json_response({"ok": False, "error": "reseller_feature_disabled"}, 410)
+            return
+        if path == "/api/app/store" or path.startswith("/api/app/store/"):
+            self._json_response({"ok": False, "error": "store_feature_disabled"}, 410)
+            return
         if path in {"/api/admin/me", "/api/admin/section"}:
             authorization = self.headers.get("Authorization", "")
             token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
@@ -1748,15 +1754,19 @@ class StoreHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         parsed = urlsplit(unquote(self.path))
+        if parsed.path == "/api/app/reseller" or parsed.path.startswith("/api/app/reseller/"):
+            self._json_response({"ok": False, "error": "reseller_feature_disabled"}, 410)
+            return
+        if parsed.path == "/api/app/store" or parsed.path.startswith("/api/app/store/"):
+            self._json_response({"ok": False, "error": "store_feature_disabled"}, 410)
+            return
         if parsed.path not in {
             "/api/admin/pair", "/api/admin/logout", "/api/admin/action",
             "/api/app/pair", "/api/app/revoke", "/api/app/deliveries/delete",
             "/api/app/download", "/api/app/data-packages/redeem",
             "/api/app/tasks/cancel", "/api/app/cloud/clear",
             "/api/app/premium/claim", "/api/app/support", "/api/app/ai/chat", "/api/app/ai/chat/stream",
-            "/api/app/store/order", "/api/app/store/redeem", "/api/app/premium/order",
-            "/api/app/reseller/apply", "/api/app/reseller/order",
-            "/api/app/reseller/receipts/hide", "/api/app/reseller/receipts/reissue",
+            "/api/app/premium/order",
             "/api/app/nikudaria/agent",
             "/api/app/update-decline", "/api/app/device-status", "/api/app/compress",
             "/api/app/announcements/respond", "/api/app/announcements/dismiss",
