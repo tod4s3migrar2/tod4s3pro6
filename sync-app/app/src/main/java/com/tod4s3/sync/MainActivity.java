@@ -3917,11 +3917,11 @@ public final class MainActivity extends Activity {
             LinearLayout account = card();
             account.addView(text("ToDus conectado", 17, true));
             account.addView(bodyText(todusPhone.isEmpty() ? "Sesión segura" : "Cuenta " + todusPhone), margin(0, 5, 0, 0));
-            if (todusPassword != null && !todusPassword.isEmpty()) {
-                Button copySessionPassword = secondaryButton("Copiar clave TODUS_PASSWORD");
+            if (todusPhone != null && !todusPhone.isEmpty() && todusPassword != null && !todusPassword.isEmpty()) {
+                Button copySessionPassword = secondaryButton("Copiar variables para VPS");
                 copySessionPassword.setTextSize(12);
                 copySessionPassword.setMinHeight(dp(40));
-                copySessionPassword.setOnClickListener(v -> confirmCopyToDusSessionPassword());
+                copySessionPassword.setOnClickListener(v -> confirmCopyToDusVariables());
                 account.addView(copySessionPassword, margin(0, 10, 0, 0));
             }
             page.addView(account, margin(0, 16, 0, 0));
@@ -6244,34 +6244,36 @@ public final class MainActivity extends Activity {
         return Math.max(1, minutes) + " min";
     }
 
-    private void confirmCopyToDusSessionPassword() {
+    private void confirmCopyToDusVariables() {
+        final String phone = todusPhone == null ? "" : todusPhone.trim();
         final String password = todusPassword == null ? "" : todusPassword.trim();
-        if (password.isEmpty()) {
-            Toast.makeText(this, "No hay una clave de sesión ToDus guardada.", Toast.LENGTH_LONG).show();
+        if (phone.isEmpty() || password.isEmpty()) {
+            Toast.makeText(this, "No hay una sesión ToDus completa guardada.", Toast.LENGTH_LONG).show();
             return;
         }
+        final String envBlock = "TODUS_PHONE=" + phone + "\nTODUS_PASSWORD=" + password;
         new android.app.AlertDialog.Builder(this)
-                .setTitle("Copiar clave de sesión ToDus")
-                .setMessage("Pega esta clave en el servidor como TODUS_PASSWORD. Por seguridad, el portapapeles se limpiará automáticamente después de 60 segundos.")
+                .setTitle("Copiar variables ToDus para VPS")
+                .setMessage("Copia TODUS_PHONE y TODUS_PASSWORD en el entorno del servicio. Por seguridad, el portapapeles se limpiará automáticamente después de 60 segundos.")
                 .setNegativeButton("Cancelar", null)
-                .setPositiveButton("Copiar", (dialog, which) -> copyToDusSessionPassword(password))
+                .setPositiveButton("Copiar", (dialog, which) -> copyToDusVariables(envBlock))
                 .show();
     }
 
-    private void copyToDusSessionPassword(String password) {
+    private void copyToDusVariables(String envBlock) {
         android.content.ClipboardManager clipboard = (android.content.ClipboardManager)
                 getSystemService(android.content.Context.CLIPBOARD_SERVICE);
         if (clipboard == null) {
             Toast.makeText(this, "No se pudo acceder al portapapeles.", Toast.LENGTH_LONG).show();
             return;
         }
-        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("TODUS_PASSWORD", password));
-        Toast.makeText(this, "Clave copiada; el portapapeles se limpiará en 60 segundos.", Toast.LENGTH_LONG).show();
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("TODUS_ENV", envBlock));
+        Toast.makeText(this, "Variables copiadas; el portapapeles se limpiará en 60 segundos.", Toast.LENGTH_LONG).show();
         handler.postDelayed(() -> {
             try {
                 android.content.ClipDescription description = clipboard.getPrimaryClipDescription();
                 if (description == null || description.getLabel() == null
-                        || !"TODUS_PASSWORD".contentEquals(description.getLabel())) return;
+                        || !"TODUS_ENV".contentEquals(description.getLabel())) return;
                 if (android.os.Build.VERSION.SDK_INT >= 28) {
                     clipboard.clearPrimaryClip();
                 } else {
@@ -6323,11 +6325,11 @@ public final class MainActivity extends Activity {
         detail.setSingleLine(false);
         detail.setPadding(dp(44), dp(6), dp(2), 0);
         card.addView(detail);
-        if (todusPassword != null && !todusPassword.isEmpty()) {
-            Button copySessionPassword = secondaryButton("Copiar clave TODUS_PASSWORD");
+        if (todusPhone != null && !todusPhone.isEmpty() && todusPassword != null && !todusPassword.isEmpty()) {
+            Button copySessionPassword = secondaryButton("Copiar variables para VPS");
             copySessionPassword.setTextSize(11);
             copySessionPassword.setMinHeight(dp(38));
-            copySessionPassword.setOnClickListener(v -> confirmCopyToDusSessionPassword());
+            copySessionPassword.setOnClickListener(v -> confirmCopyToDusVariables());
             card.addView(copySessionPassword, margin(dp(44), 8, 0, 0));
         }
         parent.addView(card, margin(0, 0, 0, 9));
