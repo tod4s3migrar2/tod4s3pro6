@@ -11671,12 +11671,22 @@ def _clear_telegram_ai_state(context: ContextTypes.DEFAULT_TYPE) -> None:
 def _clean_telegram_ai_response(text: str) -> str:
     """Quita marcadores Markdown comunes para que Telegram muestre texto limpio."""
     value = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    protected_code = []
+
+    def keep_code(code: str) -> str:
+        protected_code.append(code)
+        return f"\x00AI_CODE_{len(protected_code) - 1}\x00"
+
+    value = re.sub(
+        r"```(?:[A-Za-z0-9_+-]+)?[ \t]*(?:\n(.*?)(?:```|$)|$)",
+        lambda match: keep_code(match.group(1) or ""),
+        value,
+        flags=re.DOTALL,
+    )
+    value = re.sub(r"`([^`\n]+)`", lambda match: keep_code(match.group(1)), value)
     value = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]*", "", value)
     value = re.sub(r"(?m)^[ \t]*[*+-][ \t]+", "• ", value)
     value = re.sub(r"(?m)^[ \t]*>[ \t]?", "", value)
-    value = re.sub(r"(?s)```(?:[A-Za-z0-9_+-]+)?\n(.*?)```", r"\1", value)
-    value = value.replace("```", "")
-    value = re.sub(r"`([^`\n]+)`", r"\1", value)
     value = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"\1 — \2", value)
     value = re.sub(r"\*\*(.+?)\*\*", r"\1", value, flags=re.DOTALL)
     value = re.sub(r"__(.+?)__", r"\1", value, flags=re.DOTALL)
@@ -11684,7 +11694,15 @@ def _clean_telegram_ai_response(text: str) -> str:
     value = re.sub(r"(?<!\w)_([^\n_]+)_(?!\w)", r"\1", value)
     value = re.sub(r"~~(.+?)~~", r"\1", value, flags=re.DOTALL)
     value = re.sub(r"(?m)^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$", "", value)
+    value = value.replace("**", "").replace("__", "").replace("~~", "").replace("`", "")
+    value = re.sub(r"(?<!\S)\*(?=\S)|(?<=\S)\*(?!\S)", "", value)
+    value = re.sub(r"(?<!\w)_(?=\S)|(?<=\S)_(?!\w)", "", value)
     value = re.sub(r"\n{3,}", "\n\n", value)
+    value = re.sub(
+        r"\x00AI_CODE_(\d+)\x00",
+        lambda match: protected_code[int(match.group(1))],
+        value,
+    )
     return value.strip()
 
 

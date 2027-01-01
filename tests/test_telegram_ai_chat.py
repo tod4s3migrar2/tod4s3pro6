@@ -116,10 +116,10 @@ def test_ai_stream_updates_message_before_provider_finishes(monkeypatch):
     import time
 
     def fake_dispatch(_user_id, _messages, *, on_delta=None):
-        on_delta("Respuesta parcial")
+        on_delta("**Respuesta parcial")
         time.sleep(1.5)
-        on_delta(" completa")
-        return {"ok": True, "reply": "Respuesta parcial completa"}, 200
+        on_delta(" completa**")
+        return {"ok": True, "reply": "**Respuesta parcial completa**"}, 200
 
     monkeypatch.setattr(bot, "web_store", SimpleNamespace(dispatch_telegram_ai_chat=fake_dispatch))
     monkeypatch.setattr(bot, "is_private_update", lambda _update: True)
@@ -140,6 +140,7 @@ def test_ai_stream_updates_message_before_provider_finishes(monkeypatch):
 
     reply = message.replies[0]
     assert any(text == "Respuesta parcial" for text, _kwargs in reply.edits)
+    assert all("**" not in text for text, _kwargs in reply.edits)
     assert "ai:back" in _callback_markup(reply.reply_markup)
 
 
@@ -154,6 +155,14 @@ def test_ai_response_removes_markdown_and_keeps_source_link_readable():
         "Consulta la guía — https://example.org/guia para más información."
     )
     assert "**" not in display
+
+
+def test_ai_response_removes_unclosed_markers_and_preserves_code_operators():
+    display = bot._clean_telegram_ai_response(
+        "**Texto sin cierre\n```python\nvalor = 2 ** 3\n```"
+    )
+
+    assert display == "Texto sin cierre\nvalor = 2 ** 3"
 
 
 def test_ai_open_and_back_callbacks_toggle_mode_and_restore_main_menu(monkeypatch):
