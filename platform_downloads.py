@@ -16,10 +16,11 @@ DEFAULT_VIDEO_QUALITY = "720"
 SUPPORTED_AUDIO_QUALITIES = ("320", "192", "128")
 DEFAULT_AUDIO_QUALITY = "192"
 PLATFORM_HOST_HINTS = {
-    "facebook.com", "fb.watch", "youtube.com", "youtu.be", "instagram.com",
+    "facebook.com", "fb.com", "fb.watch", "youtube.com", "youtu.be",
+    "youtube-nocookie.com", "instagram.com", "instagr.am",
     "tiktok.com", "twitter.com", "x.com", "reddit.com", "twitch.tv",
 }
-INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
+INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com", "instagr.am"}
 YOUTUBE_PUBLIC_CLIENTS = ("mweb", "android_vr", "android", "tv_embedded", "mediaconnect")
 CNV_ORIGIN = "https://frame.y2meta-uk.com"
 CNV_KEY_URL = "https://cnv.cx/v2/sanity/key"
@@ -28,12 +29,27 @@ CNV_CONVERTER_URL = "https://cnv.cx/v2/converter"
 
 def is_youtube_url(url: str) -> bool:
     host = (urlsplit(url).hostname or "").rstrip(".").lower()
-    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+    return (
+        host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+        or host == "youtube-nocookie.com" or host.endswith(".youtube-nocookie.com")
+    )
+
+
+def is_facebook_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    return (
+        host == "fb.watch" or host.endswith(".fb.watch")
+        or host == "facebook.com" or host.endswith(".facebook.com")
+        or host == "fb.com" or host.endswith(".fb.com")
+    )
 
 
 def is_instagram_url(url: str) -> bool:
     host = (urlsplit(url).hostname or "").rstrip(".").lower()
-    return host in INSTAGRAM_HOSTS or host.endswith(".instagram.com")
+    return host in INSTAGRAM_HOSTS or host.endswith(".instagram.com") or host.endswith(".instagr.am")
 
 
 def _youtube_video_id(url: str) -> str | None:

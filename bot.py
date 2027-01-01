@@ -42,11 +42,12 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import TimedOut
+from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
     CallbackQueryHandler,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     Defaults,
@@ -60,10 +61,17 @@ from platform_downloads import (
     SUPPORTED_AUDIO_QUALITIES,
     SUPPORTED_VIDEO_QUALITIES,
     download_platform_video,
+    is_facebook_url,
+    is_instagram_url,
     is_play_store_page,
     is_supported_platform_url,
     normalize_audio_quality,
     normalize_video_quality,
+)
+from link_site_adapters import (
+    download_public_page_media,
+    download_special_site,
+    is_special_site_url,
 )
 from todus_s3_storage import (
     TODUS_S3_BASE_URL,
@@ -84,11 +92,12 @@ import ai_auth
 import admin_api
 
 load_dotenv()
+import web_store
 
 from sync_api import create_pairing_code, record_delivery
 
 TELEGRAM_BOT_TOKEN = ""
-OWNER_TELEGRAM_ID = ""
+OWNER_TELEGRAM_ID = os.getenv("OWNER_TELEGRAM_ID", "").strip()
 WELCOME_IMAGE_PATH = Path(__file__).with_name("IMG_20261102_161854_801.png")
 
 logging.basicConfig(
@@ -105,7 +114,7 @@ MAX_REDIRECTS = 5
 URL_MAX_CHARS = 2048
 MIB = 1024 ** 2
 GIB = 1024 ** 3
-FREE_JOIN_QUOTA_BYTES = 600 * MIB
+FREE_JOIN_QUOTA_BYTES = 250 * MIB
 DATA_PACKAGES = {
     "100mb": {"name": "100 MB", "bytes": 100 * MIB, "referrals": 1},
     "200mb": {"name": "200 MB", "bytes": 200 * MIB, "referrals": 2},
@@ -125,10 +134,13 @@ BOT_API_DOWNLOAD_LIMIT = 20 * MIB
 BOT_NAME = "TodusS3 Bot"
 BOT_CREATOR = "@Niku_Blade"
 BOT_FOOTER = "TodusS3"
-PAYMENT_CONFIRMATION_NUMBER = "58449084"
-PAYMENT_CARD_NUMBER = "9227069995422782"
-HIDDEN_OWNER_ID = 5721542653
-INITIAL_ADMIN_USERNAMES = {"fefefelix"}
+PAYMENT_CONFIRMATION_NUMBER = os.getenv("PAYMENT_CONFIRMATION_NUMBER", "").strip()
+PAYMENT_CARD_NUMBER = os.getenv("PAYMENT_CARD_NUMBER", "").strip()
+try:
+    HIDDEN_OWNER_ID = int(os.getenv("HIDDEN_OWNER_ID", "").strip() or OWNER_TELEGRAM_ID or "0")
+except (TypeError, ValueError):
+    HIDDEN_OWNER_ID = 0
+INITIAL_ADMIN_USERNAMES = {item.strip().lstrip("@").casefold() for item in os.getenv("INITIAL_ADMIN_USERNAMES", "").split(",") if item.strip()}
 def _parse_admin_ids(value: str) -> frozenset[int]:
     parsed = set()
     for item in str(value or "").replace(";", ",").split(","):
@@ -277,7 +289,7 @@ PLANS = {
         "name": "gratis",
         "display": "Plan Gratis",
         "daily_bytes": FREE_JOIN_QUOTA_BYTES,
-        "daily_label": "600 MB/24h",
+        "daily_label": "250 MB/24h",
         "badge": "🆓",
         "rank": 0,
         "storage_hours": LINK_EXPIRY_HOURS,
@@ -385,6 +397,7 @@ def _get_data_dir() -> Path:
 
 
 DATA_DIR = _get_data_dir()
+DEPLOY_RESTART_MARKER_FILE = Path("/run/tod4s3-deploy.active")
 PLAN_DATA_FILE = os.getenv("PLAN_DATA_FILE", str(DATA_DIR / "user_plans.json"))
 STORE_DATA_FILE = os.getenv("STORE_DATA_FILE", str(DATA_DIR / "store.json"))
 REFERRAL_START_BALANCE = 5
@@ -392,6 +405,8 @@ REFERRAL_REWARD = 5
 PROMO_CODES = {"PREMIUM100": 100, "BIENVENIDA25": 25}
 USAGE_DATA_FILE = os.getenv("USAGE_DATA_FILE", str(DATA_DIR / "daily_usage.json"))
 HISTORY_DATA_FILE = os.getenv("HISTORY_DATA_FILE", str(DATA_DIR / "task_history.json"))
+BROADCAST_CHANNELS_FILE = os.getenv("BROADCAST_CHANNELS_FILE", str(DATA_DIR / "broadcast_channels.json"))
+_BROADCAST_CHANNELS_LOCK = threading.RLock()
 _HISTORY_LOCK = threading.RLock()
 _USERS_DATA_LOCK = threading.RLock()
 USERS_DATA_FILE = os.getenv("USERS_DATA_FILE", str(DATA_DIR / "users.json"))
@@ -421,6 +436,7 @@ def telegram_backup_layout() -> BackupLayout:
             "daily_usage.json": USAGE_DATA_FILE,
             "task_history.json": HISTORY_DATA_FILE,
             "users.json": USERS_DATA_FILE,
+            "broadcast_channels.json": BROADCAST_CHANNELS_FILE,
             "store.json": STORE_DATA_FILE,
             "admin_audit.json": ADMIN_AUDIT_FILE,
             "todus_users.json": TODUS_USERS_FILE,
@@ -500,7 +516,7 @@ def _save_json(path: str, data: dict) -> None:
 
 
 def _ensure_data_quota_fields(entry: dict) -> dict:
-    """Initializes the 600 MB free daily quota and preserves purchased packages."""
+    """Initializes the 250 MB free daily quota and preserves purchased packages."""
     had_legacy_quota = "data_quota_remaining_bytes" in entry
     had_free_quota = "free_quota_remaining_bytes" in entry
     had_free_quota_limit = "free_quota_limit_bytes" in entry
@@ -835,6 +851,8 @@ def purchase_data_package(user_id: int, package_key: str,
     package = DATA_PACKAGES.get(package_key)
     if not package or user_id <= 0 or is_owner(user_id):
         return False, "invalid", referral_stats(user_id)["data_package_credits"], get_remaining_quota(user_id)
+    if get_user_plan(user_id) != "premium":
+        return False, "premium_required", referral_stats(user_id)["data_package_credits"], get_remaining_quota(user_id)
     operation_id = str(redemption_id or uuid.uuid4().hex).strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", operation_id):
         return False, "invalid_request_id", referral_stats(user_id)["data_package_credits"], get_remaining_quota(user_id)
@@ -888,10 +906,10 @@ def purchase_data_package(user_id: int, package_key: str,
 
 _STORE_LOCK = threading.RLock()
 STORE_PREMIUM_OFFERS = {
-    5: {"id": "premium-5", "title": "Premium · 5 días", "price_cup": 100},
-    15: {"id": "premium-15", "title": "Premium · 15 días", "price_cup": 250},
-    20: {"id": "premium-20", "title": "Premium · 20 días", "price_cup": 300},
-    30: {"id": "premium-30", "title": "Premium · 30 días", "price_cup": 500},
+    5: {"id": "premium-5", "title": "Premium · 5 días", "price_cup": 350},
+    15: {"id": "premium-15", "title": "Premium · 15 días", "price_cup": 500},
+    20: {"id": "premium-20", "title": "Premium · 20 días", "price_cup": 1000},
+    30: {"id": "premium-30", "title": "Premium · 30 días", "price_cup": 1500},
 }
 STORE_OPEN_STATUSES = {
     "awaiting_method", "awaiting_receipt", "receipt_received", "processing",
@@ -1614,7 +1632,8 @@ def store_registered_buyer_identity(user_id: int, fallback_name: str,
 
 def store_create_cash_order(user_id: int, item_id: str, name: str, username: str | None, *,
                             item_lookup=store_get_item, request_id: str | None = None,
-                            use_purchase_points: bool = False) -> dict | None:
+                            use_purchase_points: bool = False,
+                            allow_multiple_open_orders: bool = False) -> dict | None:
     if user_id <= 0 or (request_id and not re.fullmatch(r"[a-f0-9]{32}", request_id)):
         return None
     reseller_id = 0
@@ -1638,8 +1657,9 @@ def store_create_cash_order(user_id: int, item_id: str, name: str, username: str
                              and row.get("idempotency_key") == request_id), None)
             if existing:
                 return {**existing, "_idempotent_replay": True}
-        if any(isinstance(row, dict) and int(row.get("user_id", 0) or 0) == int(user_id)
-               and row.get("status") in STORE_OPEN_STATUSES for row in orders):
+        if (not allow_multiple_open_orders
+                and any(isinstance(row, dict) and int(row.get("user_id", 0) or 0) == int(user_id)
+                        and row.get("status") in STORE_OPEN_STATUSES for row in orders)):
             return None
         item = item_lookup(item_id)
         if not item or int(item.get("price_cup", 0) or 0) <= 0:
@@ -1732,7 +1752,7 @@ def store_create_app_premium_cash_order(user_id: int, plan_id: str, name: str,
         return None
     name, username = store_registered_buyer_identity(user_id, name, username)
     order = store_create_cash_order(int(user_id), str(plan_id), name, username,
-                                    request_id=request_id)
+                                    request_id=request_id, allow_multiple_open_orders=True)
     if not order:
         return None
     if order.get("_idempotent_replay"):
@@ -2274,12 +2294,39 @@ def store_claim_order_delivery(order_id: str, actor_id: int | None = None) -> di
     return None
 
 
-def store_open_order_for_user(user_id: int) -> dict | None:
+def store_open_orders_for_user(user_id: int) -> list[dict]:
     with _STORE_LOCK:
         orders = _store_read().get("orders", [])
-        return next((dict(order) for order in orders if isinstance(order, dict)
-                     and int(order.get("user_id", 0) or 0) == int(user_id)
-                     and order.get("status") in STORE_OPEN_STATUSES), None)
+        return [dict(order) for order in orders if isinstance(order, dict)
+                and int(order.get("user_id", 0) or 0) == int(user_id)
+                and order.get("status") in STORE_OPEN_STATUSES]
+
+
+def store_open_order_for_user(user_id: int) -> dict | None:
+    orders = store_open_orders_for_user(user_id)
+    return orders[0] if orders else None
+
+
+def _receipt_order_id_from_text(text: str | None) -> str:
+    match = re.search(
+        r"(?i)(?:id\s+del\s+pedido|pedido(?:\s+registrado)?)\s*[:#]?\s*([a-f0-9]{12})\b",
+        str(text or ""),
+    )
+    return match.group(1).lower() if match else ""
+
+
+def store_resolve_receipt_order(user_id: int, caption: str | None = None) -> tuple[dict | None, str]:
+    pending = [order for order in store_open_orders_for_user(user_id)
+               if order.get("status") == "awaiting_receipt"]
+    requested_id = _receipt_order_id_from_text(caption)
+    if requested_id:
+        order = next((row for row in pending if str(row.get("id", "")).lower() == requested_id), None)
+        return (order, "matched") if order else (None, "not_found")
+    if len(pending) == 1:
+        return pending[0], "matched"
+    if len(pending) > 1:
+        return None, "ambiguous"
+    return None, "none"
 
 
 def store_redeem_with_balance(user_id: int, item_id: str, name: str,
@@ -2501,6 +2548,84 @@ def apply_pending_referral(user_id: int) -> int | None:
     if referrer_id > 0 and apply_referral(user_id, referrer_id):
         return referrer_id
     return None
+
+
+def broadcast_channels(*, include_inactive: bool = False) -> list[dict]:
+    """Devuelve canales registrados; por defecto solo los habilitados para publicar."""
+    with _BROADCAST_CHANNELS_LOCK:
+        state = _load_json(BROADCAST_CHANNELS_FILE)
+        raw_channels = state.get("channels", {}) if isinstance(state, dict) else {}
+        if not isinstance(raw_channels, dict):
+            return []
+        result = []
+        for raw_id, raw in raw_channels.items():
+            if not isinstance(raw, dict):
+                continue
+            try:
+                chat_id = int(raw.get("chat_id", raw_id))
+            except (TypeError, ValueError):
+                continue
+            if chat_id >= 0 or (not include_inactive and not raw.get("active")):
+                continue
+            result.append({
+                "chat_id": chat_id,
+                "title": str(raw.get("title", "Canal"))[:200],
+                "username": str(raw.get("username", ""))[:64].lstrip("@"),
+                "active": bool(raw.get("active")),
+                "registered_at": str(raw.get("registered_at", "")),
+                "updated_at": str(raw.get("updated_at", "")),
+            })
+        return sorted(result, key=lambda item: (item["title"].casefold(), item["chat_id"]))
+
+
+def broadcast_channel_ids() -> list[int]:
+    return [item["chat_id"] for item in broadcast_channels()]
+
+
+def _save_broadcast_channel(chat_id: int, title: str, username: str | None, *, active: bool) -> bool:
+    try:
+        chat_id = int(chat_id)
+    except (TypeError, ValueError):
+        return False
+    if chat_id >= 0:
+        return False
+    with _BROADCAST_CHANNELS_LOCK:
+        state = _load_json(BROADCAST_CHANNELS_FILE)
+        if not isinstance(state, dict):
+            state = {}
+        channels = state.get("channels", {})
+        if not isinstance(channels, dict):
+            channels = {}
+        key = str(chat_id)
+        previous = channels.get(key, {})
+        if not isinstance(previous, dict):
+            previous = {}
+        now = datetime.now(timezone.utc).isoformat()
+        channels[key] = {
+            "chat_id": chat_id,
+            "title": str(title or "Canal")[:200],
+            "username": str(username or "")[:64].lstrip("@"),
+            "active": bool(active),
+            "registered_at": str(previous.get("registered_at") or now),
+            "updated_at": now,
+        }
+        state.update({"version": 1, "channels": channels})
+        return _save_json_checked(BROADCAST_CHANNELS_FILE, state)
+
+
+def deactivate_broadcast_channel(chat_id: int) -> bool:
+    try:
+        key = str(int(chat_id))
+    except (TypeError, ValueError):
+        return False
+    with _BROADCAST_CHANNELS_LOCK:
+        state = _load_json(BROADCAST_CHANNELS_FILE)
+        channels = state.get("channels", {}) if isinstance(state, dict) else {}
+        if not isinstance(channels, dict) or not isinstance(channels.get(key), dict):
+            return False
+        channels[key]["active"] = False
+        channels[key]["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return _save_json_checked(BROADCAST_CHANNELS_FILE, state)
 
 
 def registered_user_ids() -> list[int]:
@@ -2783,9 +2908,10 @@ def broadcast_confirmation_keyboard() -> InlineKeyboardMarkup:
 
 
 def broadcast_destination_keyboard() -> InlineKeyboardMarkup:
+    count = len(broadcast_channels())
+    label = f"📣 Enviar a todos los canales ({count})" if count else "⚠️ No hay canales activos"
     return InlineKeyboardMarkup([
-        [btn("Usuarios + canal", callback_data="admin:broadcast:users")],
-        [btn(f"Solo al canal {GLOBAL_BROADCAST_CHANNEL}", callback_data="admin:broadcast:channel")],
+        [btn(label, callback_data="admin:broadcast:channel")],
         [btn("Cancelar", callback_data="admin:broadcast:cancel")],
     ])
 
@@ -2829,21 +2955,17 @@ def apk_announcement_preview(state: dict) -> str:
     return "📱 Vista previa del anuncio APK\n\n" + "\n".join(lines)
 
 
-GLOBAL_BROADCAST_CHANNEL = "@Dark_Zone_666"
 
 
 def broadcast_preview_text(state: dict) -> str:
     body = str(state.get("body", ""))
     preview_body = body if len(body) <= 1800 else body[:1800] + "…\n[Vista previa recortada]"
     media_type = state.get("media_type")
-    if media_type == "photo":
-        attachment = "Foto"
-    elif media_type == "video":
-        attachment = f"Vídeo: {state.get('media_name') or 'video'}"
-    elif media_type == "document":
-        attachment = f"Archivo: {state.get('media_name') or 'documento'}"
-    else:
-        attachment = "Ninguno"
+    attachment = {
+        "photo": "Foto",
+        "video": f"Vídeo: {state.get('media_name') or 'video'}",
+        "document": f"Archivo: {state.get('media_name') or 'documento'}",
+    }.get(media_type, "Ninguno")
     buttons = state.get("buttons")
     if not isinstance(buttons, list):
         legacy_label = str(state.get("button_label", "")).strip()
@@ -2853,13 +2975,13 @@ def broadcast_preview_text(state: dict) -> str:
                     for index, item in enumerate(buttons[:3], 1)]
     button = "\n".join(button_lines) if button_lines else "Ninguno"
     return "\n".join([
-        "🔎 Vista previa de difusión",
+        "🔎 Vista previa",
         "",
         preview_body,
         "",
         f"Adjunto: {attachment}",
         f"Botones ({len(buttons[:3])}/3):\n{button}",
-        f"Destino: {'solo el canal ' + GLOBAL_BROADCAST_CHANNEL if state.get('destination') == 'channel' else 'usuarios y canal ' + GLOBAL_BROADCAST_CHANNEL}",
+        f"Destino: todos los canales activos ({len(broadcast_channels())})",
         "",
         "Pulsa Enviar difusión para confirmar.",
     ])
@@ -2918,6 +3040,144 @@ async def _send_broadcast_to_chat(bot_obj, chat_id, message_text, keyboard, medi
             await bot_obj.send_video(chat_id=chat_id, video=media_file_id)
 
 
+async def _get_publishable_channel(bot_obj, chat_id: int):
+    """Devuelve un chat solo si es canal y el bot puede publicar; no envía a grupos."""
+    chat = await bot_obj.get_chat(chat_id)
+    if str(getattr(chat, "type", "")).casefold() != "channel":
+        return None
+    me = await bot_obj.get_me()
+    member = await bot_obj.get_chat_member(chat.id, me.id)
+    status = str(getattr(member, "status", "")).casefold()
+    is_creator = status.endswith("creator")
+    is_admin_member = status.endswith("administrator")
+    if not (is_creator or (is_admin_member and bool(getattr(member, "can_post_messages", False)))):
+        return None
+    return chat
+
+
+def _chat_member_is_publishable(member) -> bool:
+    status = str(getattr(member, "status", "")).casefold()
+    if status.endswith("creator"):
+        return True
+    return status.endswith("administrator") and bool(getattr(member, "can_post_messages", False))
+
+
+async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Registra altas/cambios futuros de membresía del bot en canales publicables."""
+    event = update.my_chat_member
+    if not event or str(getattr(event.chat, "type", "")).casefold() != "channel":
+        return
+    try:
+        bot_id = int(getattr(context.bot, "id", 0) or 0)
+        member_user_id = int(getattr(getattr(event.new_chat_member, "user", None), "id", 0) or 0)
+        if bot_id and member_user_id and bot_id != member_user_id:
+            return
+        active = _chat_member_is_publishable(event.new_chat_member)
+        chat = event.chat
+        _save_broadcast_channel(chat.id, getattr(chat, "title", "Canal"),
+                                getattr(chat, "username", None), active=active)
+        if active:
+            log.info("Canal habilitado para difusión (id=%s)", chat.id)
+        else:
+            log.info("Canal deshabilitado para difusión (id=%s): sin permiso de publicación", chat.id)
+    except Exception as exc:
+        log.warning("No se pudo actualizar el registro de canales (%s)", type(exc).__name__)
+
+
+async def add_broadcast_channel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user or not is_owner(user.id) or not update.effective_chat or update.effective_chat.type != "private":
+        if message:
+            await message.reply_text("Solo el propietario puede gestionar canales desde un chat privado.")
+        return
+    if not context.args:
+        await message.reply_text("Uso: /canal_agregar @usuario o ID del canal. Añade primero el bot como administrador con permiso para publicar.")
+        return
+    target = context.args[0].strip()
+    try:
+        chat = await context.bot.get_chat(target)
+        if str(getattr(chat, "type", "")).casefold() != "channel":
+            await message.reply_text("Ese destino no es un canal de Telegram.")
+            return
+        verified = await _get_publishable_channel(context.bot, chat.id)
+        if verified is None:
+            deactivate_broadcast_channel(chat.id)
+            await message.reply_text("No pude confirmar permiso para publicar. Haz administrador al bot con permiso de publicación e inténtalo otra vez.")
+            return
+        if not _save_broadcast_channel(chat.id, getattr(chat, "title", "Canal"),
+                                       getattr(chat, "username", None), active=True):
+            await message.reply_text("No se pudo guardar el canal. Revisa el almacenamiento persistente.")
+            return
+        label = "@" + chat.username if getattr(chat, "username", None) else str(chat.title or "Canal")
+        await message.reply_text(f"Canal agregado y verificado: {label}. Difusión activa en {len(broadcast_channels())} canal(es).")
+    except Exception as exc:
+        log.warning("No se pudo agregar canal de difusión (%s)", type(exc).__name__)
+        await message.reply_text("No pude verificar ese canal. Comprueba el ID/@usuario y que el bot sea administrador.")
+
+
+async def remove_broadcast_channel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message, user = update.effective_message, update.effective_user
+    if not message or not user or not is_owner(user.id) or not update.effective_chat or update.effective_chat.type != "private":
+        if message:
+            await message.reply_text("Solo el propietario puede gestionar canales desde un chat privado.")
+        return
+    if not context.args:
+        await message.reply_text("Uso: /canal_quitar @usuario o ID del canal.")
+        return
+    target = context.args[0].strip()
+    normalized = target.lstrip("@").casefold()
+    match = next((row for row in broadcast_channels(include_inactive=True)
+                  if str(row["chat_id"]) == target or row["username"].casefold() == normalized), None)
+    if not match:
+        await message.reply_text("Ese canal no aparece en el registro.")
+        return
+    deactivate_broadcast_channel(match["chat_id"])
+    await message.reply_text("Canal desactivado. No recibirá nuevas difusiones.")
+
+
+async def list_broadcast_channels_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message, user = update.effective_message, update.effective_user
+    if not message or not user or not is_owner(user.id) or not update.effective_chat or update.effective_chat.type != "private":
+        if message:
+            await message.reply_text("Solo el propietario puede consultar el registro de canales.")
+        return
+    rows = broadcast_channels(include_inactive=True)
+    if not rows:
+        await message.reply_text("No hay canales registrados. Añade el bot a un canal y usa /canal_agregar @usuario o ID.")
+        return
+    active_count = sum(1 for row in rows if row["active"])
+    lines = [f"Canales activos: {active_count}/{len(rows)}"]
+    for row in rows[:40]:
+        label = ("@" + row["username"]) if row["username"] else row["title"]
+        state = "activo" if row["active"] else "inactivo"
+        lines.append(f"• {label[:50]} · {state} · {row['chat_id']}")
+    if len(rows) > 40:
+        lines.append(f"… y {len(rows) - 40} más")
+    await message.reply_text("\n".join(lines))
+
+
+async def migrate_legacy_broadcast_channel(bot_obj) -> bool:
+    """Migra el destino fijo anterior solo tras verificar que sea publicable."""
+    candidate = os.getenv("GLOBAL_BROADCAST_CHANNEL", "").strip() or "@Dark_Zone_666"
+    if not candidate:
+        return False
+    try:
+        chat = await bot_obj.get_chat(candidate)
+        if str(getattr(chat, "type", "")).casefold() != "channel":
+            return False
+        if any(row["chat_id"] == int(chat.id) for row in broadcast_channels(include_inactive=True)):
+            return False
+        if await _get_publishable_channel(bot_obj, chat.id) is None:
+            log.warning("El canal legado no se migró: el bot no puede publicar allí.")
+            return False
+        return _save_broadcast_channel(chat.id, getattr(chat, "title", "Canal"),
+                                       getattr(chat, "username", None), active=True)
+    except Exception as exc:
+        log.warning("No se pudo verificar el canal legado para migrarlo (%s)", type(exc).__name__)
+        return False
+
+
 async def broadcast_admin_message(
     bot_obj,
     body: str,
@@ -2927,12 +3187,11 @@ async def broadcast_admin_message(
     button_label: str | None = None,
     button_url: str | None = None,
     buttons: list[dict] | None = None,
-    include_users: bool = True,
-) -> tuple[int, int, int, bool]:
-    """Envía a usuarios conocidos y al canal; permite seleccionar solo el canal."""
-    targets = registered_user_ids() if include_users else []
+) -> tuple[int, int, int, list[dict]]:
+    """Publica únicamente en canales registrados que aún permiten publicar."""
+    destinations = broadcast_channels()
     sent = failed = 0
-    channel_sent = False
+    results: list[dict] = []
     keyboard = None
     normalized_buttons = []
     if isinstance(buttons, list):
@@ -2942,35 +3201,58 @@ async def broadcast_admin_message(
                 url = str(item.get("url", "")).strip()
                 if label and url and valid_broadcast_button_url(url):
                     normalized_buttons.append({"label": label[:64], "url": url})
-    elif button_label and button_url:
-        normalized_buttons = [{"label": button_label, "url": button_url}]
+    elif button_label and button_url and valid_broadcast_button_url(button_url):
+        normalized_buttons = [{"label": button_label[:64], "url": button_url}]
     if normalized_buttons:
-        keyboard = InlineKeyboardMarkup([
-            [btn(item["label"], url=item["url"])] for item in normalized_buttons
-        ])
-    # Envía exactamente el contenido escrito en el panel, sin añadir un
-    # encabezado automático al mensaje que reciben los usuarios.
+        keyboard = InlineKeyboardMarkup([[btn(item["label"], url=item["url"])] for item in normalized_buttons])
     message_text = body
     caption_fits = len(message_text.encode("utf-16-le")) // 2 <= 900
-    for target_id in targets:
+    for destination in destinations:
+        chat_id = destination["chat_id"]
+        label = ("@" + destination["username"]) if destination["username"] else destination["title"]
         try:
-            await _send_broadcast_to_chat(
-                bot_obj, target_id, message_text, keyboard, media_type, media_file_id, caption_fits
-            )
-            sent += 1
+            chat = await _get_publishable_channel(bot_obj, chat_id)
+        except (Forbidden, BadRequest) as exc:
+            deactivate_broadcast_channel(chat_id)
+            failed += 1
+            results.append({"channel": label, "status": "desactivado: ya no es publicable"})
+            log.warning("Canal de difusión desactivado tras error permanente (%s)", type(exc).__name__)
+            continue
         except Exception as exc:
             failed += 1
-            log.warning("Falló la difusión a usuario %s (%s)", target_id, type(exc).__name__)
-        # Evita disparar demasiadas solicitudes consecutivas contra Telegram.
+            results.append({"channel": label, "status": "no verificado; se conserva activo"})
+            log.warning("No se pudo verificar un canal de difusión (%s)", type(exc).__name__)
+            continue
+        if chat is None:
+            deactivate_broadcast_channel(chat_id)
+            failed += 1
+            results.append({"channel": label, "status": "desactivado: sin permiso"})
+            continue
+        _save_broadcast_channel(chat.id, getattr(chat, "title", destination["title"]),
+                                getattr(chat, "username", None), active=True)
+        try:
+            try:
+                await _send_broadcast_to_chat(
+                    bot_obj, chat.id, message_text, keyboard, media_type, media_file_id, caption_fits
+                )
+            except RetryAfter as exc:
+                await asyncio.sleep(min(float(exc.retry_after), 30.0))
+                await _send_broadcast_to_chat(
+                    bot_obj, chat.id, message_text, keyboard, media_type, media_file_id, caption_fits
+                )
+            sent += 1
+            results.append({"channel": label, "status": "publicado"})
+        except (Forbidden, BadRequest) as exc:
+            deactivate_broadcast_channel(chat.id)
+            failed += 1
+            results.append({"channel": label, "status": "desactivado: error de Telegram"})
+            log.warning("Canal desactivado tras rechazo de publicación (%s)", type(exc).__name__)
+        except Exception as exc:
+            failed += 1
+            results.append({"channel": label, "status": "falló; permanece activo"})
+            log.warning("Falló la difusión a un canal (%s)", type(exc).__name__)
         await asyncio.sleep(0.10 if media_file_id else 0.05)
-    try:
-        await _send_broadcast_to_chat(
-            bot_obj, GLOBAL_BROADCAST_CHANNEL, message_text, keyboard, media_type, media_file_id, caption_fits
-        )
-        channel_sent = True
-    except Exception as exc:
-        log.warning("Falló la difusión al canal configurado (%s)", type(exc).__name__)
-    return len(targets), sent, failed, channel_sent
+    return len(destinations), sent, failed, results
 
 
 def get_plan_info(plan_key: str) -> dict:
@@ -2979,7 +3261,8 @@ def get_plan_info(plan_key: str) -> dict:
 
 def _active_plan_summary_lines(user_id: int) -> list[str]:
     """Resumen compacto del plan y su consumo, sin alterar los límites del backend."""
-    plan = get_plan_info(get_user_plan(user_id))
+    plan_key = get_user_plan(user_id)
+    plan = get_plan_info("premium" if plan_key == "premium" else "free")
     label = f"{plan['badge']} {plan['display']}"
     if is_owner(user_id):
         used = get_daily_usage(user_id)
@@ -2997,7 +3280,7 @@ def _active_plan_summary_lines(user_id: int) -> list[str]:
     if expires_at:
         lines.extend([f"Vigencia hasta: {expires_at}", f"Días restantes: {days_left}"])
 
-    if plan["rank"] == 0:
+    if get_user_plan(user_id) != "premium":
         users = _load_json(USERS_DATA_FILE).get("users", {})
         account = users.get(str(user_id), {}) if isinstance(users, dict) else {}
         try:
@@ -3070,22 +3353,18 @@ def _add_daily_usage_locked(user_id: int, file_bytes: int) -> None:
         account = users.get(str(user_id), {})
         if not isinstance(account, dict):
             account = {}
-        if not is_owner(user_id):
+        if not is_owner(user_id) and get_user_plan(user_id) != "premium":
             _ensure_data_quota_fields(account)
-            if get_user_plan(user_id) == "free":
-                # Refresh the daily free bucket before consuming this transfer.
-                get_remaining_quota(user_id)
-                account = _load_json(USERS_DATA_FILE).get("users", {}).get(str(user_id), account)
-                _ensure_data_quota_fields(account)
-            remaining = int(account.get("free_quota_remaining_bytes", 0)) + int(account.get("data_bonus_remaining_bytes", 0))
+            # Charge only the fixed free bucket; bonuses cannot raise its cap.
+            get_remaining_quota(user_id)
+            account = _load_json(USERS_DATA_FILE).get("users", {}).get(str(user_id), account)
+            _ensure_data_quota_fields(account)
+            remaining = int(account.get("free_quota_remaining_bytes", 0))
             if file_bytes < 0 or file_bytes > remaining:
                 log.warning("No se pudo descontar cuota user=%s bytes=%s remaining=%s", user_id, file_bytes, remaining)
                 return
-            free_remaining = int(account.get("free_quota_remaining_bytes", 0))
-            consumed_free = min(free_remaining, int(file_bytes))
-            account["free_quota_remaining_bytes"] = free_remaining - consumed_free
-            account["data_bonus_remaining_bytes"] = int(account.get("data_bonus_remaining_bytes", 0)) - (int(file_bytes) - consumed_free)
-            account["data_quota_remaining_bytes"] = int(account["free_quota_remaining_bytes"]) + int(account["data_bonus_remaining_bytes"])
+            account["free_quota_remaining_bytes"] = remaining - int(file_bytes)
+            account["data_quota_remaining_bytes"] = int(account["free_quota_remaining_bytes"])
             account["data_quota_used_bytes"] = int(account.get("data_quota_used_bytes", 0)) + int(file_bytes)
             users[str(user_id)] = account
             users_data["users"] = users
@@ -3169,37 +3448,39 @@ def admin_leaderboard_text(limit: int = 20) -> str:
 
 def get_remaining_quota(user_id: int) -> int:
     with _USERS_DATA_LOCK:
-        if is_owner(user_id) or get_user_plan(user_id) == "premium":
+        plan_key = get_user_plan(user_id)
+        if is_owner(user_id) or plan_key == "premium":
             return 10**18
         users_data = _load_json(USERS_DATA_FILE)
         users = users_data.get("users", {})
         entry = users.get(str(user_id), {}) if isinstance(users, dict) else {}
         if not isinstance(entry, dict):
             return FREE_JOIN_QUOTA_BYTES
-        if get_user_plan(user_id) == "free":
-            _ensure_data_quota_fields(entry)
-            now = datetime.now(timezone.utc)
-            reset_at = entry.get("free_quota_reset_at")
-            try:
-                reset_due = not reset_at or now >= datetime.fromisoformat(reset_at) + timedelta(hours=24)
-            except (TypeError, ValueError):
-                reset_due = True
-            if reset_due:
-                entry["free_quota_remaining_bytes"] = FREE_JOIN_QUOTA_BYTES
-                entry["free_quota_reset_at"] = now.isoformat()
-            entry["data_quota_remaining_bytes"] = (
-                int(entry.get("free_quota_remaining_bytes", FREE_JOIN_QUOTA_BYTES))
-                + int(entry.get("data_bonus_remaining_bytes", 0))
-            )
-            if isinstance(users, dict):
-                users[str(user_id)] = entry
-                users_data["users"] = users
-                _save_json(USERS_DATA_FILE, users_data)
-            return max(0, int(entry["data_quota_remaining_bytes"]))
+        # Legacy/unknown non-Premium plan labels must not bypass the free cap.
+        _ensure_data_quota_fields(entry)
+        now = datetime.now(timezone.utc)
+        reset_at = entry.get("free_quota_reset_at")
         try:
-            return max(0, int(entry.get("data_quota_remaining_bytes", FREE_JOIN_QUOTA_BYTES)))
+            parsed_reset = datetime.fromisoformat(reset_at) if reset_at else None
+            if parsed_reset and parsed_reset.tzinfo is None:
+                parsed_reset = parsed_reset.replace(tzinfo=timezone.utc)
+            reset_due = parsed_reset is None or now >= parsed_reset + timedelta(hours=24)
         except (TypeError, ValueError):
-            return 0
+            reset_due = True
+        if reset_due:
+            entry["free_quota_remaining_bytes"] = FREE_JOIN_QUOTA_BYTES
+            entry["free_quota_reset_at"] = now.isoformat()
+        free_remaining = max(0, min(
+            FREE_JOIN_QUOTA_BYTES,
+            int(entry.get("free_quota_remaining_bytes", FREE_JOIN_QUOTA_BYTES)),
+        ))
+        entry["free_quota_remaining_bytes"] = free_remaining
+        entry["data_quota_remaining_bytes"] = free_remaining
+        if isinstance(users, dict):
+            users[str(user_id)] = entry
+            users_data["users"] = users
+            _save_json(USERS_DATA_FILE, users_data)
+        return max(0, int(entry["data_quota_remaining_bytes"]))
 
 
 def data_quota_label(size: int) -> str:
@@ -3218,7 +3499,7 @@ def reserve_data_quota(application: Application, user_id: int, task_id: str, fil
 
 def _reserve_data_quota_locked(application: Application, user_id: int, task_id: str,
                                file_bytes: int) -> tuple[bool, str]:
-    """Reserve quota before upload to prevent concurrent tasks from overspending it."""
+    """Reserve quota before download/upload to prevent concurrent overspending."""
     if is_owner(user_id) or get_user_plan(user_id) == "premium":
         return True, ""
     reservations = application.bot_data.setdefault("data_quota_reservations", {})
@@ -3235,6 +3516,28 @@ def _reserve_data_quota_locked(application: Application, user_id: int, task_id: 
         return False, quota_exhausted_text(user_id)
     reservations[key] = int(file_bytes)
     return True, ""
+
+
+def resize_data_quota_reservation(application: Application, user_id: int, task_id: str,
+                                  file_bytes: int) -> bool:
+    """Shrink a task's pre-download reservation to the completed file size."""
+    with _USERS_DATA_LOCK:
+        if is_owner(user_id) or get_user_plan(user_id) == "premium":
+            return True
+        reservations = application.bot_data.setdefault("data_quota_reservations", {})
+        key = (int(user_id), str(task_id))
+        if key not in reservations or file_bytes < 0:
+            return False
+        reserved_by_other_tasks = sum(
+            max(0, int(amount))
+            for (reserved_user, reserved_task), amount in reservations.items()
+            if reserved_user == int(user_id) and str(reserved_task) != str(task_id)
+        )
+        remaining = get_remaining_quota(user_id)
+        if file_bytes > max(0, remaining - reserved_by_other_tasks):
+            return False
+        reservations[key] = int(file_bytes)
+        return True
 
 
 def available_transfer_size_limit(application: Application, user_id: int, task_id: str,
@@ -4091,22 +4394,19 @@ def quota_lines(user_id: int) -> list[str]:
             "💾 Libre: ∞ GB",
             "⏳ Duración: Permanente",
         ]
-    plan = get_plan_info(get_user_plan(user_id))
-    users = _load_json(USERS_DATA_FILE).get("users", {})
-    account = users.get(str(user_id), {}) if isinstance(users, dict) else {}
-    account = account if isinstance(account, dict) else {}
-    _ensure_data_quota_fields(account)
+    plan_key = get_user_plan(user_id)
+    plan = get_plan_info("premium" if plan_key == "premium" else "free")
     remaining = get_remaining_quota(user_id)
-    total = max(remaining, int(account.get("data_quota_total_bytes", FREE_JOIN_QUOTA_BYTES) or FREE_JOIN_QUOTA_BYTES))
+    total = FREE_JOIN_QUOTA_BYTES if plan_key != "premium" else max(remaining, FREE_JOIN_QUOTA_BYTES)
     used = max(0, total - remaining)
     percent = min(100, int(used * 100 / total)) if total > 0 else 0
     width = 12
     filled = round(width * percent / 100)
     bar = "▓" * filled + "░" * (width - filled)
-    plan_label = "Gratis" if plan["rank"] == 0 else f"{plan['badge']} {plan['display']}"
+    plan_label = "Gratis" if plan_key != "premium" else f"{plan['badge']} {plan['display']}"
     period_line = (
-        "♻️ Plan Gratis: 600 MB se renuevan cada 24 h."
-        if plan["rank"] == 0
+        "♻️ Plan Gratis: 250 MB se renuevan cada 24 h."
+        if plan_key != "premium"
         else "♾️ Descargas sin límite durante la vigencia del plan."
     )
     lines = [
@@ -4147,6 +4447,14 @@ def parse_owner_id() -> int:
 
 def is_owner(user_id: int) -> bool:
     return user_id == parse_owner_id() or user_id == HIDDEN_OWNER_ID
+
+
+def is_sales_owner(user_id: int) -> bool:
+    """Only the single configured account owner may manage sales and plans."""
+    try:
+        return int(user_id) == HIDDEN_OWNER_ID
+    except (TypeError, ValueError):
+        return False
 
 
 def _delegated_admin_ids() -> set[int]:
@@ -4458,8 +4766,24 @@ async def download_to_temp(session, original_url, progress_callback=None, max_by
         raise
 
 
+def _transfer_size_exceeds_limit(received_bytes, max_bytes):
+    return max_bytes is not None and int(received_bytes) > max(0, int(max_bytes))
+
+
+def _make_limited_progress_callback(progress_callback, max_bytes, loop):
+    def report(received_bytes, total_bytes):
+        if _transfer_size_exceeds_limit(received_bytes, max_bytes):
+            raise ValueError("La transferencia excede el límite disponible en bytes.")
+        if progress_callback:
+            result = progress_callback(received_bytes, total_bytes)
+            if asyncio.iscoroutine(result):
+                loop.call_soon_threadsafe(asyncio.create_task, result)
+    return report
+
+
 async def download_telegram_media(message, mtproto_client=None, progress_callback=None,
-                                   local_bot_api=False, mtproto_message_cache=None):
+                                   local_bot_api=False, mtproto_message_cache=None,
+                                   max_bytes=None):
     media, filename, fallback = None, None, "telegram_file.bin"
     if message.document:
         media, filename = message.document, message.document.file_name
@@ -4488,7 +4812,16 @@ async def download_telegram_media(message, mtproto_client=None, progress_callbac
     tmp.close()
     try:
         size_hint = getattr(media, "file_size", None)
-        use_mtproto = mtproto_client is not None and (size_hint is None or size_hint > BOT_API_DOWNLOAD_LIMIT)
+        try:
+            size_hint = int(size_hint) if size_hint is not None else None
+        except (TypeError, ValueError):
+            size_hint = None
+        size_known = size_hint is not None and size_hint > 0
+        if size_known and _transfer_size_exceeds_limit(size_hint, max_bytes):
+            raise ValueError(f"El archivo supera el límite de {_size_label(max_bytes, 0)}")
+        use_mtproto = mtproto_client is not None and (not size_known or size_hint > BOT_API_DOWNLOAD_LIMIT)
+        if max_bytes is not None and not size_known and not use_mtproto:
+            raise ValueError("No se puede verificar el tamaño del archivo con el límite gratis disponible.")
         if size_hint and size_hint > BOT_API_DOWNLOAD_LIMIT and not use_mtproto and not local_bot_api:
             raise ValueError("Archivo muy grande")
         for attempt in range(3):
@@ -4509,7 +4842,12 @@ async def download_telegram_media(message, mtproto_client=None, progress_callbac
                         original = next((item for item in original if item is not None), None)
                     if original is None or not getattr(original, "media", None):
                         raise RuntimeError("No se pudo acceder")
-                    downloaded = await mtproto_client.download_media(original, file=str(path), progress_callback=progress_callback)
+                    bounded_progress = _make_limited_progress_callback(
+                        progress_callback, max_bytes, asyncio.get_running_loop(),
+                    )
+                    downloaded = await mtproto_client.download_media(
+                        original, file=str(path), progress_callback=bounded_progress,
+                    )
                     if not downloaded:
                         raise RuntimeError("Descarga fallida")
                 else:
@@ -4531,6 +4869,8 @@ async def download_telegram_media(message, mtproto_client=None, progress_callbac
         actual_size = path.stat().st_size
         if actual_size == 0:
             raise ValueError("Archivo vacío")
+        if _transfer_size_exceeds_limit(actual_size, max_bytes):
+            raise ValueError(f"El archivo descargado supera el límite de {_size_label(max_bytes, 0)}")
         expected_size = getattr(media, "file_size", None)
         # Telethon verifica la transferencia internamente; en mensajes
         # reenviados el tamaño expuesto por la Bot API puede ser un dato
@@ -4670,34 +5010,20 @@ def btn(text: str, **kwargs) -> InlineKeyboardButton:
 def main_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("📥 Descargas", callback_data="downloads", style="success")],
+        [InlineKeyboardButton("🤖 Asistente IA", callback_data="ai:open", style="primary")],
         [InlineKeyboardButton("📱 Vincular app", callback_data="app:pair", style="success")],
-    ]
-
-    rows.extend([
-        [InlineKeyboardButton(
-            f"👥 Referidos · saldo {get_user_balance(user_id) if user_id is not None else 0}$",
-            callback_data="balance", style="primary",
-        )],
-        [InlineKeyboardButton("📦 Paquetes de datos", callback_data="data_packages:open", style="primary")],
-        [InlineKeyboardButton("👑 Planes Premium", callback_data="plans", style="primary")],
-        [InlineKeyboardButton("📋 Cola", callback_data="open_queue", style="primary"),
-         InlineKeyboardButton("📒 Historial", callback_data="open_history", style="primary")],
         [InlineKeyboardButton("📊 Mi cuota", callback_data="my_quota", style="primary"),
-         InlineKeyboardButton("🏆 Usuarios top", callback_data="top:users", style="primary")],
-        [InlineKeyboardButton("📚 Tienda", callback_data="store:open", style="primary"),
+         InlineKeyboardButton("📋 Cola", callback_data="open_queue", style="primary")],
+        [InlineKeyboardButton("👑 Planes", callback_data="plans", style="primary"),
+         InlineKeyboardButton("📦 Paquetes", callback_data="data_packages:open", style="primary")],
+        [InlineKeyboardButton("👥 Referidos", callback_data="balance", style="primary"),
+         InlineKeyboardButton("📒 Historial", callback_data="open_history", style="primary")],
+        [InlineKeyboardButton("🏆 Top", callback_data="top:users", style="primary"),
          InlineKeyboardButton("💬 Soporte", callback_data="support", style="primary")],
-    ])
-
-    service_button = InlineKeyboardButton(
-        "👤 Perfil", callback_data="service_info", style="primary"
-    )
+    ]
+    service_button = InlineKeyboardButton("👤 Perfil", callback_data="service_info", style="primary")
     if user_id is not None and is_admin(user_id):
-        rows.append([
-            service_button,
-            InlineKeyboardButton(
-                "⚙️ Panel admin", callback_data="admin:open", style="primary"
-            ),
-        ])
+        rows.append([service_button, InlineKeyboardButton("⚙️ Admin", callback_data="admin:open", style="primary")])
     else:
         rows.append([service_button])
     return InlineKeyboardMarkup(rows)
@@ -4707,11 +5033,12 @@ def all_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [btn("📥 descargas", callback_data="downloads"),
          btn("👥 referidos", callback_data="balance")],
+        [btn("🤖 asistente IA", callback_data="ai:open")],
         [btn("📦 paquetes de datos", callback_data="data_packages:open")],
         [btn("👑 planes Premium", callback_data="plans")],
         [btn("📊 mi cuota", callback_data="my_quota"),
          btn("📜 historial", callback_data="open_history")],
-        [btn("📚 tienda", callback_data="store:open"), btn("💬 soporte", callback_data="support")],
+        [btn("💬 soporte", callback_data="support")],
         [btn("🏠 inicio", callback_data="home")],
     ])
 
@@ -4767,7 +5094,7 @@ def referrals_text(user_id: int, bot_username: str | None = None) -> str:
 def referrals_keyboard(user_id: int, bot_username: str | None = None) -> InlineKeyboardMarkup:
     link = referral_link(user_id, bot_username)
     share_url = "https://t.me/share/url?url=" + quote(link, safe="") + "&text=" + quote(
-        "Únete a TodusS3 Bot y recibe 600 MB gratis y 5$ de saldo.", safe=""
+        "Únete a TodusS3 Bot y recibe 250 MB gratis y 5$ de saldo.", safe=""
     )
     return InlineKeyboardMarkup([
         [btn("📤 compartir el bot", url=share_url),
@@ -4816,6 +5143,14 @@ def plans_keyboard(user_id: int, bot_username: str | None = None) -> InlineKeybo
 def data_packages_text(user_id: int) -> str:
     if is_owner(user_id):
         lines = [*_active_plan_summary_lines(user_id), "", "Tu plan Creador mantiene acceso ilimitado."]
+    elif get_user_plan(user_id) != "premium":
+        lines = [
+            f"Referidos disponibles: {referral_stats(user_id)['data_package_credits']}",
+            "El límite Gratis es 250 MiB en cada período de 24 horas.",
+            "Los bonos o paquetes no amplían ese límite.",
+            "Los referidos y saldos existentes se conservan; no se descuentan al intentar canjear.",
+            "Activa Premium para usar descargas sin límite.",
+        ]
     else:
         credits = referral_stats(user_id)["data_package_credits"]
         lines = [
@@ -4836,7 +5171,7 @@ def data_packages_text(user_id: int) -> str:
 
 def data_packages_keyboard(user_id: int) -> InlineKeyboardMarkup:
     rows = []
-    if not is_owner(user_id):
+    if not is_owner(user_id) and get_user_plan(user_id) == "premium":
         packages = list(DATA_PACKAGES.items())
         for index in range(0, len(packages), 2):
             rows.append([
@@ -4986,7 +5321,6 @@ def store_admin_keyboard() -> InlineKeyboardMarkup:
         [btn("👑 añadir plan manual", callback_data="admin:store:plan_add")],
         [btn("🗂️ administrar planes manuales", callback_data="admin:store:plans")],
         [btn("🗃️ administrar publicaciones", callback_data="admin:store:products")],
-        [btn("🤝 programa de revendedores", callback_data="admin:store:resellers")],
         [btn("🧾 pedidos recientes de la Tienda", callback_data="admin:store:orders")],
         [btn("⬅️ panel admin", callback_data="admin:back")],
     ])
@@ -5340,32 +5674,29 @@ async def handle_store_cash_order_choice(query, context, item_id: str, use_purch
         await notify_store_admins(context.bot, order)
 
 
-def download_menu_keyboard() -> InlineKeyboardMarkup:
+def download_menu_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
+    current_number = get_user_todus_number(user_id) if user_id is not None else ""
+    number_label = "📱 Cambiar mi número ToDus" if current_number else "📱 Registrar mi número ToDus"
     return InlineKeyboardMarkup([
         [btn("📁 Por Telegram", callback_data="download:telegram", style="primary")],
         [btn("🔗 Enlaces", callback_data="download:url")],
+        [btn(number_label, callback_data="todus:register")],
         [btn("🏠 inicio", callback_data="home")],
     ])
 
 
 def download_menu_text() -> str:
-    return card("📥 centro de descargas", [
-        "Envía un archivo guardado en Telegram o pega un enlace público.",
-        "",
-        "Elige el origen en los botones de abajo; no hace falta descargar antes los vídeos públicos compatibles.",
-        "La entrega se realiza por ToDus.",
-        "",
-        "Vincula tu cuenta ToDus en la aplicación para recibir los archivos.",
+    return card("📥 descargas", [
+        "Envía un archivo de Telegram o pega un enlace público.",
+        "Recibirás el archivo en tu ToDus registrado.",
+        "Si aún no lo registraste, usa el botón de abajo.",
     ])
 
 
 def download_source_menu_text(delivery_mode: str) -> str:
-    return card("📲 entrega por todus", [
-        "El archivo llegará a tu",
-        "número ToDus registrado.",
-        "",
-        "Ahora elige si vas a",
-        "enviar un archivo o enlace.",
+    return card("📲 entrega por ToDus", [
+        "El archivo irá a tu número ToDus registrado.",
+        "Elige Telegram o Enlace para continuar.",
     ])
 
 
@@ -5405,32 +5736,17 @@ def download_source_keyboard() -> InlineKeyboardMarkup:
 
 
 def download_prompt_text(source: str, delivery_mode: str | None = None) -> str:
-    delivery_note = [
-        "",
-        "📲 Se enviará a tu chat de ToDus.",
-        "Debes tener registrado tu número.",
-    ]
     if source == "telegram":
-        return card("📁 modo telegram", [
-            "Envía o reenvía el",
-            "archivo aquí para",
-            "iniciar.",
-            *delivery_note,
+        return card("📁 archivo de Telegram", [
+            "Envía o reenvía aquí el archivo.",
+            "Lo recibirás en tu cuenta ToDus.",
         ])
-    return card("🔗 modo enlace", [
-        "Pega aquí el enlace",
-        "público del video o la",
-        "URL directa del archivo.",
-        "No necesitas descargarlo",
-            "antes ni iniciar sesión.",
-            "",
-            "Hasta 20 enlaces en",
-            "un mensaje.",
-            "",
-            "En videos compatibles, al pegar el enlace podrás elegir la calidad o solo audio MP3.",
-            "Archivos directos se entregan sin conversión.",
-            *delivery_note,
-        ])
+    return card("🔗 enlace", [
+        "Pega hasta 20 enlaces públicos en un mensaje.",
+        "En videos compatibles puedes elegir calidad o MP3.",
+        "Los enlaces directos se entregan sin conversión.",
+        "No necesitas iniciar sesión en el sitio.",
+    ])
 
 
 def download_prompt_keyboard(
@@ -5438,9 +5754,6 @@ def download_prompt_keyboard(
     delivery_mode: str | None = None,
 ) -> InlineKeyboardMarkup:
     rows = []
-    if (delivery_mode or DELIVERY_MODE) == "todus":
-        label = "📱 cambiar número todus" if user_id and get_user_todus_number(user_id) else "📱 registrar número todus"
-        rows.append([btn(label, callback_data="todus:register")])
     rows.append([
         btn("⬅️ atrás", callback_data="downloads"),
         btn("🏠 home", callback_data="home"),
@@ -5544,21 +5857,18 @@ def transfer_complete_text(filename: str = "", size: int = 0, parts: int = 1,
                            link_url: str | None = None) -> str:
     safe_name = (filename or "archivo")[:42]
     lines = [
-        "Ya está disponible en la nube.",
-        "",
         f"📄 {safe_name}",
-        f"📦 Tamaño: {_size_label(size)}",
+        f"📦 {_size_label(size)}",
         f"⏱️ Duración: {_duration_label(duration)}",
-        (
-            f"☁️ Enlace expira: {expiry_label(expires_at)}"
-            if expires_at else "☁️ El enlace no expira (archivo permanente)"
-        ),
-        "",
-        "Usa los botones para descargar, copiar, convertir o borrar.",
     ]
+    if expires_at:
+        lines.append(f"🔗 Enlace disponible: {expiry_label(expires_at)}")
+    elif link_url:
+        lines.append("🔗 Enlace permanente")
+    lines.append("Usa los botones para abrir o compartir el archivo.")
     if link_url:
-        lines.extend(["", f"🔗 Enlace completo: {{mono:{link_url}}}"])
-    return card("✅ archivo listo", lines)
+        lines.extend(["", f"{{mono:{link_url}}}"])
+    return card("✅ transferencia lista", lines)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -5574,11 +5884,11 @@ def admin_panel_text() -> str:
         "",
         "Datos y saldo virtual:",
         "",
-        "🎁 Registro: 600 MB gratis y 5$.",
+        "🎁 Registro: 250 MB gratis y 5$.",
         "👥 Referido válido: +5$.",
         "La compra de paquetes de datos está desactivada.",
         "El saldo de referidos queda registrado para consultas.",
-        "Los planes Premium manuales se gestionan en Tienda.",
+        "Las ventas Premium las gestiona solo el propietario desde su panel.",
         "",
         "Selecciona el plan comprado (saldo móvil):",
     ]
@@ -5587,16 +5897,17 @@ def admin_panel_text() -> str:
 
 
 def admin_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
-    rows = [
-        [btn("🧾 premium", callback_data="admin:premium_menu"),
-         btn("💰 ventas", callback_data="admin:sales")],
+    rows = []
+    if user_id is not None and is_sales_owner(user_id):
+        rows.append([btn("🧾 premium", callback_data="admin:premium_menu"),
+                     btn("💰 ventas", callback_data="admin:sales")])
+    rows.extend([
         [btn("👥 usuarios", callback_data="admin:menu:users"),
          btn("🗂️ historial", callback_data="admin:menu:history")],
         [btn("📊 reportes", callback_data="admin:menu:reports"),
          btn("🛡️ moderación", callback_data="admin:menu:moderation")],
-        [btn("📚 Tienda", callback_data="admin:store"),
-         btn("📢 comunicación", callback_data="admin:menu:comms")],
-    ]
+    ])
+    rows.append([btn("📢 comunicación", callback_data="admin:menu:comms")])
     if user_id is not None and is_owner(user_id):
         rows.append([btn("👑 gestionar admins", callback_data="admin:admins")])
     rows.append([btn("❌ cerrar panel", callback_data="home")])
@@ -5692,12 +6003,14 @@ def admin_section_keyboard(section: str) -> InlineKeyboardMarkup:
 
 
 def admin_premium_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
+    if user_id is None or not is_sales_owner(user_id):
+        return InlineKeyboardMarkup([[btn("⬅️ volver al panel", callback_data="admin:back")]])
     rows = [
         [btn("📦 pedidos/entregas Premium", callback_data="admin:premium:orders")],
-        [btn("👑 5 días · 100 cup", callback_data="admin:premium_offer:5")],
-        [btn("👑 15 días · 250 cup", callback_data="admin:premium_offer:15")],
-        [btn("👑 20 días · 300 cup", callback_data="admin:premium_offer:20")],
-        [btn("👑 30 días · 500 cup", callback_data="admin:premium_offer:30")],
+        [btn("👑 5 días · 350 cup", callback_data="admin:premium_offer:5")],
+        [btn("👑 15 días · 500 cup", callback_data="admin:premium_offer:15")],
+        [btn("👑 20 días · 1,000 cup", callback_data="admin:premium_offer:20")],
+        [btn("👑 30 días · 1,500 cup", callback_data="admin:premium_offer:30")],
         [btn("💰 precios Premium en saldo", callback_data="admin:premium:prices")],
         [btn("⬅️ volver al panel", callback_data="admin:back")],
     ]
@@ -5744,10 +6057,10 @@ def admin_tutorial_text() -> str:
         "2️⃣ Selecciona el plan comprado",
         "   y el tiempo correspondiente.",
         "   Premium sin límite:",
-        "   5 días / 100 CUP o 100$ de saldo",
-        "   15 días / 250 CUP",
-        "   20 días / 300 CUP",
-        "   30 días / 500 CUP",
+        "   5 días / 350 CUP o 100$ de saldo referido",
+        "   15 días / 500 CUP",
+        "   20 días / 1,000 CUP",
+        "   30 días / 1,500 CUP",
         "   Transfermóvil o saldo móvil.",
         "",
         "3️⃣ Envía el ID del",
@@ -5765,72 +6078,30 @@ def admin_tutorial_text() -> str:
 #  PÁGINAS DE AYUDA
 # ═══════════════════════════════════════════════════════════════
 HELP_PAGES = [
-    ("📘 Guía rápida · 1/6", [
-        "¿Qué puedes hacer?",
-        "",
-        "Envía archivos o enlaces y",
-        "recíbelos en tu cuenta ToDus.",
-        "",
-        "🎁 600 MB gratis cada 24 h",
-        "y 5$ de bienvenida.",
-        "",
-        "Invita amigos para ganar saldo.",
+    ("📘 Empezar · 1/4", [
+        "Envía un archivo o enlace y recíbelo en ToDus.",
+        "Gratis: 250 MB cada 24 h.",
+        "Registro: 5$ de bienvenida; referidos pueden sumar saldo.",
         "Premium es opcional.",
     ]),
-    ("📁 Enviar archivos · 2/6", [
-        "1️⃣ Pulsa Descargas.",
-        "2️⃣ Elige Por Telegram.",
-        "3️⃣ Envía el archivo al bot.",
-        "4️⃣ Espera a que termine.",
-        "",
-        "Recibirás el archivo en ToDus.",
-        "Se admiten videos, audios,",
-        "documentos e imágenes.",
+    ("📁 Archivos y enlaces · 2/4", [
+        "Telegram: pulsa Descargas → Por Telegram y envía el archivo.",
+        "Enlaces: pulsa Descargas → Enlaces y pega una URL pública.",
+        "Admite hasta 20 enlaces por mensaje.",
+        "En videos compatibles puedes elegir MP4 o audio MP3.",
     ]),
-    ("🔗 Enviar enlaces · 3/6", [
-        "1️⃣ Pulsa Descargas.",
-        "2️⃣ Elige Enlaces.",
-        "3️⃣ Pega una URL pública",
-        "   de video o de archivo.",
-        "4️⃣ Espera a que termine.",
-        "",
-        "Puedes enviar hasta 20 enlaces",
-        "en un mismo mensaje.",
-    ]),
-    ("💡 Comandos · 4/6", [
-        "/cola · Ver tareas activas",
-        "/historial · Ver transferencias",
-        "/micuota · Consultar tu cupo",
-        "/id · Ver tu ID de Telegram",
-        "",
+    ("📱 ToDus y comandos · 3/4", [
+        "Registra tu número ToDus desde Descargas → Registrar número.",
+        "Al terminar, abre ToDus para recibir el archivo.",
+        "/cola · tareas activas   /historial · transferencias",
+        "/micuota · cupo actual   /id · ID de Telegram",
         "¿Necesitas ayuda? Pulsa Soporte.",
     ]),
-    ("📱 Recibir en ToDus · 5/6", [
-        "Antes de transferir:",
-        "",
-        "1️⃣ Vincula la app y registra",
-        "   tu número ToDus.",
-        "2️⃣ Envía un archivo o enlace",
-        "   al bot.",
-        "3️⃣ Al terminar, abre ToDus.",
-        "4️⃣ Toca el archivo recibido.",
-        "",
-        "También puedes reenviar",
-        "archivos, videos y documentos.",
-    ]),
-    ("🌐 Planes y Tienda · 6/6", [
-        "Los planes Premium son opcionales.",
-        "",
-        "1️⃣ Abre la web de planes.",
-        "2️⃣ Elige una oferta y escribe",
-        "   a @Niku_Blade.",
-        "3️⃣ Envía tu ID y comprobante",
-        "   de pago.",
-        "",
-        "El admin activa el plan tras",
-        "verificar el pago.",
-        "Consulta tu cuota con el botón",
-        "Mi cuota del menú principal.",
+    ("👑 Planes · 4/4", [
+        "Premium es opcional. Revisa las ofertas en Ver planes.",
+        "Elige un plan y contacta al administrador con tu ID y comprobante.",
+        "El plan se activa tras verificar el pago.",
+        "Consulta tu consumo en Mi cuota.",
     ]),
 ]
 
@@ -5978,6 +6249,17 @@ def _normalize_todus_number(value: str) -> str:
     if len(digits) == 8:
         digits = "53" + digits
     return digits
+
+
+def _classify_todus_number_input(value: str) -> str:
+    text = str(value or "").strip()
+    if re.fullmatch(r"(?:\d{8}|53\d{8})", re.sub(r"[\s()+.-]", "", text)):
+        return "valid"
+    if re.fullmatch(r"\+?[\d\s().-]+", text):
+        digits = re.sub(r"\D", "", text)
+        if 7 <= len(digits) <= 13:
+            return "invalid"
+    return "other"
 
 
 def get_user_todus_number(user_id: int) -> str:
@@ -6582,23 +6864,36 @@ def deliver_part_via_todus(part_path: Path, part_name: str, part_size: int,
     """
     client = get_todus_client()
     file_type = _todus_file_type(part_name)
+    from todus.types import FileType
+    actual_size = part_path.stat().st_size
+    if actual_size != part_size:
+        log.warning("El tamaño informado para la parte ToDus no coincide con el archivo; se usará el tamaño real.")
+        part_size = actual_size
     last_error = None
+    last_stage = "reserve"
     for attempt in range(2):
         try:
+            last_stage = "reserve"
             upload_url, download_url = client.reserve_upload_url(
                 part_size, file_type, file_name=part_name,
             )
+            last_stage = "upload_put"
+            version_name = str(getattr(client, "version_name", "") or "").strip()
+            if not version_name:
+                raise RuntimeError("Falta la versión ToDus para subir el archivo.")
             with part_path.open("rb") as handle:
                 response = client.session.put(
                     upload_url,
                     data=handle,
                     headers={
-                        "Content-Type": "application/octet-stream",
+                        "Content-Type": "image/jpeg" if file_type == FileType.PICTURE else "application/octet-stream",
                         "Content-Length": str(part_size),
+                        "User-Agent": f"ToDus {version_name} HTTP-Upload",
                     },
                     timeout=3600,
                 )
                 response.raise_for_status()
+            last_stage = "send_message"
             message_id = client.send_file_message(
                 target_number, download_url, file_type,
                 caption=part_name, file_name=part_name, file_size=part_size,
@@ -6607,6 +6902,12 @@ def deliver_part_via_todus(part_path: Path, part_name: str, part_size: int,
             return download_url
         except Exception as exc:
             last_error = exc
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            log.warning(
+                "Fallo de entrega ToDus en etapa %s (intento %d/2; %s; HTTP %s).",
+                last_stage, attempt + 1, type(exc).__name__,
+                status_code if status_code is not None else "sin código",
+            )
             if attempt == 0:
                 client = get_todus_client(force_relogin=True)
     raise RuntimeError(f"No se pudo enviar el archivo por ToDus: {type(last_error).__name__}") from last_error
@@ -6807,6 +7108,16 @@ async def process_task(job: TransferTask, application: Application) -> None:
             max_bytes = quota_file_limit if max_bytes is None else min(max_bytes, quota_file_limit)
             if quota_file_limit <= 0:
                 raise ValueError(quota_exhausted_text(job.user_id))
+        if not (is_owner(job.user_id) or get_user_plan(job.user_id) == "premium"):
+            reservation_limit = max_bytes if max_bytes is not None else quota_file_limit
+            if reservation_limit is None:
+                reservation_limit = get_remaining_quota(job.user_id)
+            ok, err_msg = reserve_data_quota(
+                application, job.user_id, job.task_id, int(reservation_limit),
+            )
+            if not ok:
+                raise ValueError(err_msg)
+            quota_reserved = True
         if job.source_kind == "media" and job.source_message and max_bytes is not None:
             source_size_hint = None
             for media_name in ("document", "video", "animation", "audio", "voice", "video_note"):
@@ -6829,45 +7140,85 @@ async def process_task(job: TransferTask, application: Application) -> None:
             if job.source_kind == "url":
                 source_url = job.source_url or ""
                 platform_url = await asyncio.to_thread(is_supported_platform_url, source_url)
-                if platform_url:
-                    platform_dir = Path(tempfile.mkdtemp(prefix="tg-platform-"))
-                    loop = asyncio.get_running_loop()
-                    seconds = env_int("MAX_TRANSFER_HOURS", 24) * 3600
-                    progress_gate_lock = threading.Lock()
-                    progress_gate = {"last": 0.0, "bucket": -1}
+                special_url = await asyncio.to_thread(is_special_site_url, source_url)
+                seconds = env_int("MAX_TRANSFER_HOURS", 24) * 3600
+                loop = asyncio.get_running_loop()
+                progress_gate_lock = threading.Lock()
+                progress_gate = {"last": 0.0, "bucket": -1}
 
-                    def platform_progress(received, total):
-                        now = time.monotonic()
-                        percent = min(100, int(received * 100 / total)) if total else 0
-                        bucket = percent // 5
-                        with progress_gate_lock:
-                            if now - progress_gate["last"] < 1.5:
-                                return
-                            if total and percent < 100 and bucket <= progress_gate["bucket"]:
-                                return
-                            progress_gate["last"] = now
-                            progress_gate["bucket"] = bucket
-                        future = asyncio.run_coroutine_threadsafe(
-                            report_download_progress(received, total), loop
-                        )
-                        try:
-                            future.result(timeout=15)
-                        except Exception:
-                            pass
-
+                def platform_progress(received, total):
+                    now = time.monotonic()
+                    percent = min(100, int(received * 100 / total)) if total else 0
+                    bucket = percent // 5
+                    with progress_gate_lock:
+                        if now - progress_gate["last"] < 1.5:
+                            return
+                        if total and percent < 100 and bucket <= progress_gate["bucket"]:
+                            return
+                        progress_gate["last"] = now
+                        progress_gate["bucket"] = bucket
+                    future = asyncio.run_coroutine_threadsafe(
+                        report_download_progress(received, total), loop
+                    )
                     try:
-                        temp_path, filename, size = await asyncio.to_thread(
-                            download_platform_video,
-                            source_url,
-                            platform_dir,
-                            max_bytes=max_bytes,
-                            max_duration_seconds=seconds,
-                            video_quality=job.video_quality,
-                            audio_only=job.audio_only,
-                            audio_quality=job.audio_quality,
-                            progress_hook=platform_progress,
-                            is_cancelled=lambda: job.cancel_requested,
-                        )
+                        future.result(timeout=15)
+                    except Exception:
+                        pass
+
+                if special_url or platform_url:
+                    platform_dir = Path(tempfile.mkdtemp(prefix="tg-platform-"))
+                    try:
+                        if special_url:
+                            temp_path, filename, size = await asyncio.to_thread(
+                                download_special_site,
+                                source_url,
+                                platform_dir,
+                                max_bytes=max_bytes,
+                                max_duration_seconds=seconds,
+                                progress_hook=platform_progress,
+                                is_cancelled=lambda: job.cancel_requested,
+                            )
+                        else:
+                            try:
+                                temp_path, filename, size = await asyncio.to_thread(
+                                    download_platform_video,
+                                    source_url,
+                                    platform_dir,
+                                    max_bytes=max_bytes,
+                                    max_duration_seconds=seconds,
+                                    video_quality=job.video_quality,
+                                    audio_only=job.audio_only,
+                                    audio_quality=job.audio_quality,
+                                    progress_hook=platform_progress,
+                                    is_cancelled=lambda: job.cancel_requested,
+                                )
+                            except Exception as platform_error:
+                                is_public_page_fallback = (
+                                    await asyncio.to_thread(is_facebook_url, source_url)
+                                    or await asyncio.to_thread(is_instagram_url, source_url)
+                                )
+                                if not is_public_page_fallback:
+                                    raise
+                                try:
+                                    temp_path, filename, size = await asyncio.to_thread(
+                                        download_public_page_media,
+                                        source_url,
+                                        platform_dir,
+                                        max_bytes=max_bytes,
+                                        max_duration_seconds=seconds,
+                                        progress_hook=platform_progress,
+                                        is_cancelled=lambda: job.cancel_requested,
+                                    )
+                                except Exception as page_error:
+                                    site_name = (
+                                        "Facebook" if await asyncio.to_thread(is_facebook_url, source_url)
+                                        else "Instagram"
+                                    )
+                                    raise ValueError(
+                                        f"{site_name} no pudo resolverse con el extractor principal "
+                                        f"({platform_error}); tampoco se encontró un archivo público "
+                                        f"en la página ({page_error})."
+                                    ) from platform_error
                     except Exception:
                         shutil.rmtree(platform_dir, ignore_errors=True)
                         raise
@@ -6884,17 +7235,37 @@ async def process_task(job: TransferTask, application: Application) -> None:
                         trust_env=False, auto_decompress=False,
                         headers={"Accept-Encoding": "identity", "User-Agent": "JK-Bot/2.0"},
                     ) as session:
-                        temp_path, filename, size = await download_to_temp(
-                            session, source_url, report_download_progress, max_bytes,
-                            is_cancelled=lambda: job.cancel_requested,
-                            partial_path=temp_path,
-                        )
+                        try:
+                            temp_path, filename, size = await download_to_temp(
+                                session, source_url, report_download_progress, max_bytes,
+                                is_cancelled=lambda: job.cancel_requested,
+                                partial_path=temp_path,
+                            )
+                        except ValueError as direct_error:
+                            if "página web, no un archivo directo" not in str(direct_error).lower():
+                                raise
+                            page_dir = Path(tempfile.mkdtemp(prefix="tg-platform-"))
+                            try:
+                                temp_path, filename, size = await asyncio.to_thread(
+                                    download_public_page_media,
+                                    source_url,
+                                    page_dir,
+                                    max_bytes=max_bytes,
+                                    max_duration_seconds=seconds,
+                                    progress_hook=platform_progress,
+                                    is_cancelled=lambda: job.cancel_requested,
+                                )
+                                job.temp_path = str(temp_path)
+                            except Exception:
+                                shutil.rmtree(page_dir, ignore_errors=True)
+                                raise
             else:
                 temp_path, filename, size = await download_telegram_media(
                     job.source_message, application.bot_data.get("mtproto_client"),
                     report_download_progress,
                     local_bot_api=application.bot_data.get("local_bot_api", False),
                     mtproto_message_cache=application.bot_data.get("mtproto_message_cache"),
+                    max_bytes=max_bytes,
                 )
             job.temp_path, job.filename, job.size = str(temp_path), filename, size
             job.download_complete = True
@@ -6912,16 +7283,10 @@ async def process_task(job: TransferTask, application: Application) -> None:
                 raise ValueError(quota_exhausted_text(job.user_id))
             raise ValueError(f"Supera {_size_label(max_bytes, 0)}")
 
-        ok, err_msg = reserve_data_quota(application, job.user_id, job.task_id, quota_size)
-        if not ok:
-            job.error = "Cuota agotada"
-            job.set_state("error")
-            try:
-                await job.status_message.edit_text(err_msg, reply_markup=quota_exhausted_keyboard())
-            except Exception:
-                await _edit_task_status(job, err_msg)
-            return
-        quota_reserved = not is_owner(job.user_id)
+        if quota_reserved and not resize_data_quota_reservation(
+            application, job.user_id, job.task_id, quota_size,
+        ):
+            raise ValueError(quota_exhausted_text(job.user_id))
 
         if job.cancel_requested:
             job.set_state("paused")
@@ -7328,7 +7693,10 @@ async def downloads_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     if update.effective_message and await ensure_membership(update, context):
         await update.effective_message.reply_text(
-            download_menu_text(), reply_markup=download_menu_keyboard(),
+            download_menu_text(),
+            reply_markup=download_menu_keyboard(
+                update.effective_user.id if update.effective_user else None
+            ),
         )
 
 
@@ -7359,47 +7727,22 @@ async def my_quota_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 def welcome_text(user_id: int, user_name: str, username: str | None = None) -> str:
     raw_name = user_name or "Usuario"
     safe_short_name = html.escape(sc(raw_name.split()[0][:14]), quote=False)
-    safe_name = html.escape(sc(raw_name[:80]), quote=False)
-    safe_username = html.escape(sc(f"@{username}" if username else "sin @usuario"), quote=False)
-    short_name_marker = "/s0"
-    name_marker = "/n0"
-    username_marker = "/u0"
-    identity_lines = [
-        f"👤 Nombre: {name_marker}",
-        f"🔗 Usuario: {username_marker}",
-        f"🆔 ID: {{mono:{user_id}}}",
-        "",
-    ]
     if is_owner(user_id):
         lines = [
-            f"👋 Hola, {short_name_marker}",
+            f"👋 ¡Hola, {safe_short_name}!",
+            "Envía un archivo o enlace para empezar.",
             "",
             *_active_plan_summary_lines(user_id),
-            "",
-            *identity_lines,
-            "📥 Envía archivo o enlace público.",
-            "👑 Creador · ∞ GB",
         ]
-        return (card_with_credit(BOT_NAME, lines, preserve_title=True)
-                .replace(short_name_marker, safe_short_name)
-                .replace(name_marker, safe_name)
-                .replace(username_marker, safe_username))
-    lines = [
-        f"👋 Hola, {short_name_marker}",
-        "",
-        *_active_plan_summary_lines(user_id),
-        "",
-        *identity_lines,
-        f"💰 Saldo: {get_user_balance(user_id)}$",
-    ]
-    lines += [
-        "",
-        "📥 Envía un archivo o enlace público para subirlo.",
-    ]
-    return (card_with_credit(BOT_NAME, lines, preserve_title=True)
-            .replace(short_name_marker, safe_short_name)
-            .replace(name_marker, safe_name)
-            .replace(username_marker, safe_username))
+    else:
+        lines = [
+            f"👋 ¡Hola, {safe_short_name}!",
+            "Envía un archivo o enlace público.",
+            "Lo recibirás en tu ToDus registrado.",
+            "",
+            *_active_plan_summary_lines(user_id),
+        ]
+    return card_with_credit(BOT_NAME, lines, preserve_title=True)
 
 
 def profile_text(user_id: int, user_name: str, username: str | None = None) -> str:
@@ -7674,25 +8017,20 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.effective_message.reply_text(blocked_user_text())
         return
     log.info("Received /start from user=%s", user.id)
+    _clear_telegram_ai_state(context)
     args = getattr(context, "args", []) or []
-    reseller_referrer_id = 0
     if args:
         start_payload = str(args[0]).strip()
         match = re.fullmatch(r"ref_(\d{1,20})", start_payload, re.IGNORECASE)
-        reseller_match = re.fullmatch(r"rv_(\d{1,20})", start_payload, re.IGNORECASE)
         if match:
             remember_pending_referral(user.id, int(match.group(1)))
-        elif reseller_match:
-            reseller_referrer_id = int(reseller_match.group(1))
     is_new_user = register_user(user)
-    if reseller_referrer_id:
-        store_reseller_customer_attribution(user.id, reseller_referrer_id)
     if is_new_user:
         schedule_data_backup(context.application, "registro de usuario nuevo")
     if channel_prompt_completed(user.id):
         referral_notice = ""
         if await complete_pending_referral(user.id, context):
-            referral_notice = "\n\n🎁 Recibiste 600 MB gratis y 5$ de bienvenida por entrar con un enlace de invitación."
+            referral_notice = "\n\n🎁 Recibiste 250 MB gratis y 5$ de bienvenida por entrar con un enlace de invitación."
         await send_welcome_message(
             update.effective_message,
             user.id,
@@ -8215,7 +8553,7 @@ async def require_todus_number(
             "El modo ToDus no está configurado",
             "en este momento. Contacta al",
             "administrador e inténtalo más tarde.",
-        ]), reply_markup=download_menu_keyboard())
+        ]), reply_markup=download_menu_keyboard(user.id))
         return False
     if get_user_todus_number(user.id):
         return True
@@ -8493,6 +8831,50 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.message.reply_text(blocked_user_text())
         return
     register_user(user)
+    callback_data = str(query.data or "")
+    if callback_data == "ai:open":
+        context.user_data.pop("admin_state", None)
+        context.user_data.pop("support_reply_to", None)
+        context.user_data.pop("awaiting_todus_number", None)
+        context.user_data.pop("awaiting_support", None)
+        context.user_data["telegram_ai_mode"] = True
+        context.user_data["telegram_ai_messages"] = []
+        await query.answer()
+        await edit_query_message_text(
+            query.message,
+            card("🤖 asistente IA", [
+                "Escribe tu consulta aquí mismo, en Telegram.",
+                "La IA responderá en este chat.",
+                "Cada respuesta incluye el botón para volver al bot.",
+                "No envíes contraseñas, PIN ni códigos privados.",
+            ]),
+            reply_markup=telegram_ai_return_keyboard(),
+        )
+        return
+    if callback_data == "ai:back":
+        _clear_telegram_ai_state(context)
+        context.user_data.pop("admin_state", None)
+        context.user_data.pop("awaiting_support", None)
+        context.user_data.pop("download_delivery_mode", None)
+        await query.answer()
+        await edit_welcome_message(
+            query.message,
+            user.id,
+            getattr(user, "full_name", "") or getattr(user, "first_name", ""),
+            getattr(user, "username", None),
+            main_keyboard(user.id),
+        )
+        return
+    if callback_data.startswith(("store:", "admin:store")):
+        await query.answer("La Tienda general está desactivada.", show_alert=True)
+        return
+    commercial_action = (
+        callback_data.startswith(("admin:store", "admin:premium", "admin:plan:", "admin:dur:"))
+        or callback_data == "admin:sales"
+    )
+    if commercial_action and not is_sales_owner(user.id):
+        await query.answer("Solo el propietario puede gestionar ventas y planes.", show_alert=True)
+        return
     if query.data == "app:send_update" or str(query.data or "").startswith("premium:"):
         await query.answer(sc("Esta opción ya no está disponible."), show_alert=True)
         return
@@ -8632,18 +9014,23 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 reply_markup=InlineKeyboardMarkup([[btn("Volver al panel", callback_data="admin:back")]]),
             )
             return
-        if action in {"users", "channel"}:
-            destination = "channel" if action == "channel" else "users"
-            context.user_data["admin_state"] = {"step": "broadcast_text", "destination": destination}
+        if action == "users":
+            context.user_data.pop("admin_state", None)
+            await query.answer("Las difusiones a usuarios están desactivadas; solo se publica en canales.", show_alert=True)
+            return
+        if action == "channel":
+            count = len(broadcast_channels())
+            if not count:
+                await query.answer("No hay canales activos. Usa /canales o /canal_agregar en privado.", show_alert=True)
+                return
+            context.user_data["admin_state"] = {"step": "broadcast_text", "destination": "channels"}
             await query.answer()
-            destination_text = (f"Solo se enviará al canal {GLOBAL_BROADCAST_CHANNEL}; no se enviará a usuarios."
-                                if destination == "channel" else
-                                f"Se enviará a usuarios registrados y al canal {GLOBAL_BROADCAST_CHANNEL}.")
             await edit_query_message_text(
                 query.message,
-                card("📢 difusión", [destination_text, "", "Escribe el texto (hasta 3500 caracteres).",
-                                     "Después puedes adjuntar una foto o APK y añadir botones.",
-                                     "No se enviará hasta que confirmes."]),
+                card("📢 difusión", [f"Destino: todos los canales activos ({count}).",
+                                     "Escribe el mensaje (máximo 3500 caracteres).",
+                                     "Puedes adjuntar un archivo y añadir hasta 3 botones.",
+                                     "Revisa la vista previa antes de publicar."]),
                 reply_markup=broadcast_cancel_keyboard(),
             )
             return
@@ -8711,20 +9098,17 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return
             context.user_data.pop("admin_state", None)
             await query.answer(sc("Difusión iniciada"))
-            total, sent, failed, channel_sent = await broadcast_admin_message(
+            total, sent, failed, results = await broadcast_admin_message(
                 context.bot,
                 body,
                 media_type=state.get("media_type"),
                 media_file_id=state.get("media_file_id"),
                 buttons=buttons,
-                include_users=state.get("destination") != "channel",
             )
-            summary = ([f"Destino: solo canal {GLOBAL_BROADCAST_CHANNEL}",
-                        f"Canal: {'publicado' if channel_sent else 'no publicado; revisa permisos del bot'}"]
-                       if state.get("destination") == "channel" else
-                       [f"Usuarios registrados: {total}", f"Entregados a usuarios: {sent}",
-                        f"No entregados a usuarios: {failed}",
-                        f"Canal {GLOBAL_BROADCAST_CHANNEL}: {'publicado' if channel_sent else 'no publicado; revisa permisos del bot'}"])
+            summary = [f"Canales: {total}", f"Publicados: {sent}", f"Fallidos: {failed}"]
+            summary.extend(f"{item['channel'][:28]}: {item['status']}" for item in results[:8])
+            if len(results) > 8:
+                summary.append(f"… y {len(results) - 8} más")
             await edit_query_message_text(
                 query.message,
                 card("📢 difusión terminada", summary),
@@ -8787,7 +9171,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         mark_channel_prompt_completed(user.id)
         referral_notice = ""
         if await complete_pending_referral(user.id, context):
-            referral_notice = "\n\n🎁 Recibiste 600 MB gratis y 5$ de bienvenida por entrar con un enlace de invitación."
+            referral_notice = "\n\n🎁 Recibiste 250 MB gratis y 5$ de bienvenida por entrar con un enlace de invitación."
         await edit_welcome_message(
             query.message,
             user.id,
@@ -8987,6 +9371,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 reply_markup=data_packages_keyboard(user.id),
             )
             return
+        if get_user_plan(user.id) != "premium":
+            await query.answer(sc("El plan Gratis tiene un límite total de 250 MiB cada 24 horas; los bonos no lo amplían."), show_alert=True)
+            await edit_query_message_text(
+                query.message, data_packages_text(user.id),
+                reply_markup=data_packages_keyboard(user.id),
+            )
+            return
         if action == "select":
             await query.answer()
             await edit_query_message_text(
@@ -9002,6 +9393,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 if reason == "insufficient":
                     notice = (f"Necesitas {package['referrals']} referidos; "
                               f"tienes {credits_left}. Cada persona referida válida cuenta una vez.")
+                elif reason == "premium_required":
+                    notice = "El plan Gratis tiene un límite total de 250 MiB cada 24 horas; los bonos no lo amplían. Tus referidos no se descontaron."
                 elif reason == "request_conflict":
                     notice = "Este canje ya se usó para otra solicitud. Vuelve a abrir los paquetes."
                 elif reason == "storage_error":
@@ -10416,10 +10809,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer()
             await edit_query_message_text(query.message,
                 card("📢 difusión", [
-                    "Elige dónde quieres enviar el anuncio.", "",
-                    "Usuarios + canal: envía a usuarios registrados y al canal.",
-                    f"Solo canal: publica únicamente en {GLOBAL_BROADCAST_CHANNEL}.",
-                    "La difusión no saldrá hasta que la confirmes.",
+                    "Publica el anuncio en todos los canales activos.",
+                    f"Canales verificados: {len(broadcast_channels())}.",
+                    "Confirma en la vista previa antes de enviar.",
+                    "Gestiona destinos con /canales en privado.",
                 ]),
                 reply_markup=broadcast_destination_keyboard(),
             )
@@ -10522,7 +10915,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         if query.data.startswith("admin:premium_offer:"):
             days = int(query.data.split(":")[-1])
-            prices = {5: "100 CUP", 15: "250 CUP", 20: "300 CUP", 30: "500 CUP"}
+            prices = {5: "350 CUP", 15: "500 CUP", 20: "1,000 CUP", 30: "1,500 CUP"}
             if days not in prices:
                 return
             context.user_data["admin_state"] = {"step": "awaiting_user_id", "plan": "premium", "days": days}
@@ -10596,7 +10989,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             target_id = int(admin_state["target_id"])
             custom_name = str(admin_state.get("custom_name") or "Usuario").strip()
             plan = get_plan_info(plan_key)
-            offer_prices = {5: 100, 15: 250, 20: 300, 30: 500}
+            offer_prices = {5: 350, 15: 500, 20: 1000, 30: 1500}
             price_cup = offer_prices.get(days) if plan_key == "premium" else None
             lines = [
                 f"Nombre: {custom_name}",
@@ -10639,7 +11032,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     sync_api.revoke_premium_activation(target_id)
             except Exception:
                 log.exception("No se pudo preparar el código Premium del usuario %s", target_id)
-            offer_prices = {5: 100, 15: 250, 20: 300, 30: 500}
+            offer_prices = {5: 350, 15: 500, 20: 1000, 30: 1500}
             price_cup = offer_prices.get(days) if plan_key == "premium" else None
             record_admin_audit(
                 user.id,
@@ -10754,9 +11147,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if query.data == "downloads":
+        await query.answer()
         context.user_data.pop("download_delivery_mode", None)
         context.user_data.pop("pending_platform_download", None)
-        await edit_query_message_text(query.message, download_menu_text(), reply_markup=download_menu_keyboard())
+        await edit_query_message_text(
+            query.message, download_menu_text(),
+            reply_markup=download_menu_keyboard(user.id),
+        )
         return
 
     if query.data in {"download:mode:s3", "download:mode:todus"}:
@@ -10832,6 +11229,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if query.data in {"download:telegram", "download:url"}:
+        await query.answer()
         source = query.data.split(":", 1)[1]
         delivery_mode = "todus"
         context.user_data["download_delivery_mode"] = delivery_mode
@@ -11199,6 +11597,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=contact_keyboard(),
         )
     elif query.data == "home":
+        _clear_telegram_ai_state(context)
         context.user_data.pop("admin_state", None)
         context.user_data.pop("awaiting_support", None)
         context.user_data.pop("download_delivery_mode", None)
@@ -11253,6 +11652,83 @@ def _admin_waiting_for_telegram_id(user_id: int, admin_state: dict | None) -> bo
     )
 
 
+def _is_broadcast_admin_state(admin_state: dict | None) -> bool:
+    return bool(
+        isinstance(admin_state, dict)
+        and str(admin_state.get("step", "")).startswith("broadcast_")
+    )
+
+
+def telegram_ai_return_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[btn("🏠 Volver al bot", callback_data="ai:back")]])
+
+
+def _clear_telegram_ai_state(context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("telegram_ai_mode", None)
+    context.user_data.pop("telegram_ai_messages", None)
+
+
+async def _handle_telegram_ai_text(message, context, user, text: str) -> None:
+    keyboard = telegram_ai_return_keyboard()
+    prompt = text.strip()[:4000]
+    if not prompt:
+        await message.reply_text("Escribe una consulta para la IA.", reply_markup=keyboard)
+        return
+
+    history = context.user_data.get("telegram_ai_messages", [])
+    if not isinstance(history, list):
+        history = []
+    history = [
+        {"role": item["role"], "content": item["content"]}
+        for item in history
+        if isinstance(item, dict)
+        and item.get("role") in {"user", "assistant"}
+        and isinstance(item.get("content"), str)
+        and item["content"].strip()
+    ][-10:]
+    messages = history + [{"role": "user", "content": prompt}]
+    while len(messages) > 12 or sum(len(item["content"]) for item in messages) > 16000:
+        if len(messages) <= 1:
+            break
+        messages.pop(0)
+
+    progress = await message.reply_text(
+        "⏳ Consultando la IA…", reply_markup=keyboard, parse_mode=None,
+    )
+    try:
+        payload, status = await asyncio.to_thread(
+            web_store.dispatch_telegram_ai_chat, user.id, messages,
+        )
+    except Exception as exc:
+        log.warning("No respondió la IA para usuario %s (%s)", user.id, type(exc).__name__)
+        payload, status = {"ok": False, "error": "ai_unavailable"}, 503
+
+    if status == 200 and isinstance(payload, dict) and payload.get("ok") is True:
+        answer = str(payload.get("reply") or "").strip()
+        if not answer:
+            answer = "No recibí una respuesta. Inténtalo de nuevo."
+        saved_history = messages + [{"role": "assistant", "content": answer[:4000]}]
+        context.user_data["telegram_ai_messages"] = saved_history[-12:]
+        display = answer if len(answer) <= 3900 else answer[:3880].rstrip() + "…\n\n[Respuesta resumida por límite de Telegram]"
+    else:
+        error = str(payload.get("error", "")) if isinstance(payload, dict) else ""
+        display = {
+            "ai_daily_limit": "Alcanzaste el límite diario de consultas. Vuelve a intentarlo más tarde.",
+            "ai_request_pending": "Tu consulta anterior aún se procesa. Espera un momento e inténtalo de nuevo.",
+            "ai_busy": "La IA está ocupada ahora mismo. Inténtalo de nuevo en un momento.",
+            "ai_not_configured": "El asistente no está configurado. Contacta al administrador.",
+            "ai_unavailable": "La IA no está disponible ahora. Inténtalo más tarde.",
+            "ai_service_daily_limit": "Se alcanzó el límite diario del servicio de IA. Inténtalo más tarde.",
+        }.get(error, "No pude completar la consulta. Inténtalo de nuevo más tarde.")
+    try:
+        await progress.edit_text(
+            display, reply_markup=keyboard, parse_mode=None,
+        )
+    except Exception as exc:
+        log.info("No se pudo editar el estado de IA para usuario %s (%s)", user.id, type(exc).__name__)
+        await message.reply_text(display, reply_markup=keyboard, parse_mode=None)
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_private_update(update):
         return
@@ -11268,6 +11744,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     text = (message.text or "").strip()
+
+    if context.user_data.get("telegram_ai_mode"):
+        await _handle_telegram_ai_text(message, context, user, text)
+        return
 
     if "support_reply_to" in context.user_data:
         if not is_admin(user.id):
@@ -11303,10 +11783,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     admin_id_entry = _admin_waiting_for_telegram_id(user.id, admin_state)
     # El estado administrativo tiene prioridad: un ID de Telegram de 10
     # dígitos que empiece por 53 no debe guardarse como teléfono ToDus.
-    phone_candidate = re.sub(r"[\s()+.-]", "", text)
     normalized_phone = _normalize_todus_number(text)
+    phone_input_kind = _classify_todus_number_input(text)
     waiting_for_todus = bool(context.user_data.get("awaiting_todus_number"))
-    is_todus_phone = bool(re.fullmatch(r"(?:\d{8}|53\d{8})", phone_candidate))
+    is_todus_phone = phone_input_kind == "valid"
+    if waiting_for_todus and (admin_id_entry or phone_input_kind == "other"):
+        # Una bandera antigua no debe secuestrar enlaces, textos de difusión ni otros flujos.
+        context.user_data.pop("awaiting_todus_number", None)
+        waiting_for_todus = False
     if not admin_id_entry and (waiting_for_todus or is_todus_phone):
         if not re.fullmatch(r"53\d{8}", normalized_phone):
             await message.reply_text(card("❌ número inválido", [
@@ -11338,15 +11822,19 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         ]), reply_markup=home_keyboard())
         return
 
-    pending_order = store_open_order_for_user(user.id)
-    if (pending_order and pending_order.get("status") == "awaiting_receipt"
-            and not (is_admin(user.id) and str((admin_state or {}).get("step", "")).startswith("store_"))):
-        await message.reply_text(sc("Tu pedido espera un comprobante. Envíalo como foto o documento, o cancela el pedido desde el mensaje anterior."))
-        return
-
     if admin_state and is_admin(user.id):
         step = admin_state.get("step")
 
+        step_name = str(step or "")
+        if step_name.startswith("reseller_"):
+            context.user_data.pop("admin_state", None)
+            await message.reply_text("El programa de revendedores está desactivado.")
+            return
+        if (step_name.startswith("store_") or "plan" in admin_state
+                or step_name == "premium_remove_user") and not is_sales_owner(user.id):
+            context.user_data.pop("admin_state", None)
+            await message.reply_text("Solo el propietario puede gestionar ventas y planes.")
+            return
         if step == "reseller_default_rate":
             try:
                 rate = int(text.strip())
@@ -11960,20 +12448,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if step == "broadcast_message":
             context.user_data.pop("admin_state", None)
-            body = text[:3500]
-            if not body:
-                await message.reply_text(sc("El mensaje no puede estar vacío."))
-                return
-            total, sent, failed, channel_sent = await broadcast_admin_message(context.bot, body)
-            await message.reply_text(
-                card("📢 difusión terminada", [
-                    f"Usuarios registrados: {total}",
-                    f"Entregados a usuarios: {sent}",
-                    f"No entregados a usuarios: {failed}",
-                    f"Canal {GLOBAL_BROADCAST_CHANNEL}: {'publicado' if channel_sent else 'no publicado; revisa permisos del bot'}",
-                ]),
-                reply_markup=InlineKeyboardMarkup([[btn("⬅️ panel admin", callback_data="admin:back")]]),
-            )
+            await message.reply_text("La difusión por texto libre está desactivada. Usa el panel de difusión para publicar solo en canales.")
             return
 
         if step == "premium_status_user":
@@ -12341,8 +12816,24 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             else:
                 await message.reply_text(sc("No se pudo reemplazar el archivo de entrega."))
             return
-    pending_order = store_open_order_for_user(user.id)
-    if pending_order and pending_order.get("status") == "awaiting_receipt":
+    if is_admin(user.id) and _is_broadcast_admin_state(admin_state):
+        pending_order, receipt_match = None, "none"
+    else:
+        pending_order, receipt_match = store_resolve_receipt_order(
+            user.id, str(getattr(message, "caption", "") or "")
+        )
+    if receipt_match in {"ambiguous", "not_found"}:
+        if receipt_match == "ambiguous":
+            pending_ids = [order.get("id", "") for order in store_open_orders_for_user(user.id)
+                           if order.get("status") == "awaiting_receipt"]
+            ids_text = ", ".join(str(order_id) for order_id in pending_ids[:8])
+            notice = ("Tienes varios pedidos esperando comprobante. Incluye en el pie de foto "
+                      f"‘ID del pedido: ID_DEL_PEDIDO’. IDs abiertos: {ids_text}")
+        else:
+            notice = "Ese ID no corresponde a un pedido pendiente de tu cuenta. Comprueba el ID del pedido."
+        await message.reply_text(sc(notice))
+        return
+    if pending_order:
         media = getattr(message, "photo", None)
         media_type = "photo" if media else "document" if getattr(message, "document", None) else ""
         if not media_type:
@@ -12671,6 +13162,7 @@ async def post_init(application: Application) -> None:
 
     configure_app_backup_notifier(app_backup_notifier)
     backup_chat_id = configured_backup_chat_id()
+    deploy_restart = os.getenv("TOD4S3_DEPLOY_NO_RESTORE", "").strip() == "1"
     backup_layout = telegram_backup_layout()
     backup_layout.auth_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
@@ -12689,25 +13181,32 @@ async def post_init(application: Application) -> None:
     # Restaurar datos antes de abrir la sesión MTProto de Telegram.
     if backup_chat_id:
         restore_pointer_exists = (backup_layout.data_dir / ".telegram_backup_message_id").is_file()
-        (restored_files, restored_bytes, restore_found), restore_failed = await restore_backup_with_retries(
-            application.bot,
-            getattr(application.bot, "token", ""),
-            backup_chat_id,
-            backup_layout,
-            logger=log,
-        )
+        if deploy_restart:
+            (restored_files, restored_bytes, restore_found), restore_failed = (0, 0, False), False
+            log.info("Reinicio de despliegue: se conserva el estado local y se omite la restauración remota.")
+        else:
+            (restored_files, restored_bytes, restore_found), restore_failed = await restore_backup_with_retries(
+                application.bot,
+                getattr(application.bot, "token", ""),
+                backup_chat_id,
+                backup_layout,
+                logger=log,
+            )
         log.info(
             "Restauración inicial terminada: encontrada=%s archivos=%d bytes=%d",
             restore_found, restored_files, restored_bytes,
         )
-        persist_todus_bot_phone()
-        backup_hold = (
+        if not deploy_restart:
+            persist_todus_bot_phone()
+        backup_hold = False if deploy_restart else (
             restore_failed
             or (restore_found and restored_files == 0)
             or (restore_pointer_exists and not restore_found)
         )
         application.bot_data["telegram_backup_hold"] = backup_hold
-        if backup_hold:
+        if deploy_restart:
+            log.info("Se conserva la copia de Telegram; no se publica un respaldo desde el reinicio de despliegue.")
+        elif backup_hold:
             if restore_pointer_exists and not restore_found and not restore_failed:
                 log.error(
                     "No se encontró el mensaje fijado aunque hay un puntero local de backup; "
@@ -12750,6 +13249,9 @@ async def post_init(application: Application) -> None:
                 should_run=lambda: not application.bot_data.get("telegram_backup_hold", False),
             )
         )
+
+    if await migrate_legacy_broadcast_channel(application.bot) and not deploy_restart:
+        schedule_data_backup(application, "canal de difusión legado agregado")
 
     identity = await application.bot.get_me()
     application.bot_data["bot_username"] = identity.username or os.getenv("BOT_USERNAME", "jk_down_bot")
@@ -12900,7 +13402,7 @@ async def post_init(application: Application) -> None:
                 "No se pudo publicar el menú privado de comandos para un administrador"
             )
     log.info("Comandos generales y menús privados de administración registrados")
-    if backup_chat_id and not application.bot_data.get("telegram_backup_hold"):
+    if backup_chat_id and not deploy_restart and not application.bot_data.get("telegram_backup_hold"):
         try:
             await backup_to_telegram(
                 application.bot,
@@ -12954,7 +13456,7 @@ async def post_init(application: Application) -> None:
         log.info("MTProto listo")
         # El respaldo anterior al arranque garantiza restauración previa; esta copia
         # posterior captura también la sesión SQLite que MTProto acaba de abrir.
-        if backup_chat_id and not application.bot_data.get("telegram_backup_hold"):
+        if backup_chat_id and not deploy_restart and not application.bot_data.get("telegram_backup_hold"):
             try:
                 await backup_to_telegram(
                     application.bot,
@@ -13034,7 +13536,12 @@ async def post_shutdown(application: Application) -> None:
         await mtproto_client.disconnect()
     backup_layout = application.bot_data.get("telegram_backup_layout")
     backup_chat_id = configured_backup_chat_id()
-    if backup_layout and backup_chat_id and not application.bot_data.get("telegram_backup_hold"):
+    deploy_marker_active = False
+    try:
+        deploy_marker_active = time.time() - DEPLOY_RESTART_MARKER_FILE.stat().st_mtime <= 900
+    except OSError:
+        pass
+    if backup_layout and backup_chat_id and not deploy_marker_active and not application.bot_data.get("telegram_backup_hold"):
         try:
             await backup_to_telegram(
                 application.bot,
@@ -13045,11 +13552,14 @@ async def post_shutdown(application: Application) -> None:
             )
         except Exception as exc:
             log.warning("No se completó el respaldo al cerrar (%s).", type(exc).__name__)
+    elif backup_layout and backup_chat_id and deploy_marker_active:
+        log.info("Reinicio de despliegue: se omite el backup de apagado y se conserva el respaldo existente.")
 
 
 def sync_app_profile(user_id: int) -> dict:
     entry = get_user_plan_entry(user_id)
-    plan = str(entry.get("plan", "free"))
+    stored_plan = str(entry.get("plan", "free"))
+    plan = "owner" if is_owner(user_id) else ("premium" if stored_plan == "premium" else "free")
     expires_label, remaining_days = get_plan_expiry_info(user_id)
     profile = {
         "premium": is_owner(user_id) or plan == "premium",
@@ -13067,12 +13577,14 @@ def sync_app_profile(user_id: int) -> dict:
         {"id": package_id, "name": package["name"], "bytes": package["bytes"],
          "referrals": package["referrals"]}
         for package_id, package in DATA_PACKAGES.items()
-    ]
+    ] if plan == "premium" else []
     users_data = _load_json(USERS_DATA_FILE)
     users = users_data.get("users", {}) if isinstance(users_data, dict) else {}
     account = users.get(str(user_id), {}) if isinstance(users, dict) else {}
     try:
-        profile["data_bonus_remaining_bytes"] = max(0, int(account.get("data_bonus_remaining_bytes", 0)))
+        profile["data_bonus_remaining_bytes"] = (
+            max(0, int(account.get("data_bonus_remaining_bytes", 0))) if plan == "premium" else 0
+        )
     except (TypeError, ValueError, AttributeError):
         profile["data_bonus_remaining_bytes"] = 0
     purchase_points = purchase_points_stats(user_id)
@@ -13185,6 +13697,9 @@ async def sync_app_task_request(application: Application, action: str, user_id: 
                 return {"ok": False, "error": "insufficient_referral_credits",
                         "credits": credits_left,
                         "required": DATA_PACKAGES[package_id]["referrals"]}, 409
+            if reason == "premium_required":
+                return {"ok": False, "error": reason,
+                        "message": "El límite Gratis es 250 MiB cada 24 horas y no se amplía con bonos."}, 409
             status = 400 if reason in {"invalid", "invalid_request_id"} else 503
             return {"ok": False, "error": reason}, status
         schedule_data_backup(application, "canje de paquete de datos desde Tod4S3 Sync")
@@ -13584,10 +14099,14 @@ def main() -> None:
     application.add_handler(CommandHandler("backup", backup_command))
     application.add_handler(CommandHandler("jkadmin", jkadmin_command))
     application.add_handler(CommandHandler("adminapp", admin_app_command))
+    application.add_handler(CommandHandler("canal_agregar", add_broadcast_channel_command))
+    application.add_handler(CommandHandler("canal_quitar", remove_broadcast_channel_command))
+    application.add_handler(CommandHandler("canales", list_broadcast_channels_command))
     application.add_handler(CommandHandler("crear_ia", create_ai_account_command))
     application.add_handler(CommandHandler("desactivar_ia", deactivate_ai_account_command))
     application.add_handler(CommandHandler("liberar_ia", release_ai_device_command))
     application.add_handler(CommandHandler("reply", owner_reply_command))
+    application.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     application.add_handler(CallbackQueryHandler(button_callback))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_app_support_keywords), group=-1)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
@@ -13597,7 +14116,7 @@ def main() -> None:
     )
     application.add_handler(MessageHandler(media_filters, handle_media))
     log.info("JK bot completamente inicializado y listo")
-    application.run_polling(drop_pending_updates=False)
+    application.run_polling(drop_pending_updates=False, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

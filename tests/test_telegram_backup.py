@@ -161,6 +161,10 @@ class TelegramBackupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(layout.state_files["user_plans.json"], Path(telegram_bot.PLAN_DATA_FILE))
         self.assertEqual(layout.state_files["sync_app.json"], Path(telegram_bot.SYNC_APP_STATE_FILE))
         self.assertEqual(
+            layout.state_files["broadcast_channels.json"],
+            Path(telegram_bot.BROADCAST_CHANNELS_FILE),
+        )
+        self.assertEqual(
             layout.state_files["secondary_ai_bot_state.json"],
             Path(telegram_bot.SECONDARY_AI_BOT_STATE_FILE),
         )
@@ -633,6 +637,19 @@ class RestoreBeforeMtprotoTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(app.bot_data["telegram_backup_hold"])
                 self.assertEqual(events, ["restore"])
                 await telegram_bot.post_shutdown(app)
+
+                events.clear()
+                deploy_app = SimpleNamespace(bot=fake_bot, bot_data={"task_queue": None})
+                deploy_marker = layout.data_dir / "deploy.active"
+                with patch.object(telegram_bot, "DEPLOY_RESTART_MARKER_FILE", deploy_marker), patch.dict(
+                    "os.environ", {"TOD4S3_DEPLOY_NO_RESTORE": "1"}
+                ):
+                    await telegram_bot.post_init(deploy_app)
+                    self.assertFalse(deploy_app.bot_data["telegram_backup_hold"])
+                    self.assertEqual(events, [])
+                    deploy_marker.write_text("active", encoding="utf-8")
+                    await telegram_bot.post_shutdown(deploy_app)
+                    self.assertEqual(events, [])
 
 
 if __name__ == "__main__":

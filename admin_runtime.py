@@ -189,9 +189,9 @@ def _actions_for(bot: Any, user_id: int, section: str) -> list[dict[str, Any]]:
             _action("apk_announcement_delete", "Eliminar aviso de Sync", [
                 _field("announcement_id", "ID del aviso"), confirmation("ELIMINAR")
             ], danger=True, confirm="El aviso dejará de mostrarse a los usuarios de la APK."),
-            _action("telegram_broadcast", "Difundir mensaje a usuarios del bot", [
+            _action("telegram_broadcast", "Difundir mensaje a todos los canales", [
                 _field("message", "Mensaje de texto", "multiline"), confirmation("ENVIAR")
-            ], danger=True, confirm="La difusión enviará un mensaje a los usuarios registrados del bot."),
+            ], danger=True, confirm="La difusión publicará el mensaje en todos los canales activos donde el bot pueda publicar."),
         ]
     if section == "backups":
         actions = [_action("create_backup", "Crear respaldo ahora", [], confirm="Se creará un respaldo con la configuración actual.")]
@@ -424,18 +424,18 @@ def _read_section_sync(bot: Any, application: Any, user_id: int, section: str) -
             created = datetime.fromtimestamp(int(notice.get("created_at", 0) or 0), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             items.append(_item(f"{notice.get('icon', '📢')} {_text(notice.get('title', ''), 72)} · {notice.get('id', '')}",
                                f"Respuestas: {notice.get('response_count', 0)}", created))
-        items.append(_item("Usuarios registrados para difusión", len(bot.registered_user_ids()), "La difusión de Telegram requiere confirmación escrita."))
+        items.append(_item("Canales activos para difusión", len(bot.broadcast_channels()), "Solo canales verificados con permiso de publicación."))
         status = application.bot_data.get("admin_broadcast_status", {})
         if isinstance(status, dict) and status:
             state = str(status.get("state", ""))
             if state == "running":
-                items.append(_item("Última difusión", f"En curso · {status.get('total', 0)} usuarios"))
+                items.append(_item("Última difusión", f"En curso · {status.get('total', 0)} canales"))
             elif state == "completed":
-                items.append(_item("Última difusión", f"{status.get('sent', 0)}/{status.get('total', 0)} enviados · {status.get('failed', 0)} fallidos",
-                                   f"Canal: {'sí' if status.get('channel_sent') else 'no'} · {status.get('completed_at', '')}"))
+                items.append(_item("Última difusión", f"{status.get('sent', 0)}/{status.get('total', 0)} canales publicados · {status.get('failed', 0)} fallidos",
+                                   str(status.get('completed_at', ''))))
             elif state == "error":
                 items.append(_item("Última difusión", "Falló", str(status.get("error", "Error interno"))))
-        summary = "Publica avisos visibles en Sync o envía un texto a usuarios registrados del bot."
+        summary = "Publica avisos de Sync o difunde texto solo en canales verificados."
     elif section == "backups":
         title = "Respaldos"
         layout = application.bot_data.get("telegram_backup_layout")
@@ -760,28 +760,26 @@ async def _execute_action(bot: Any, application: Any, actor_id: int,
         _known_fields(args, {"message", "confirm_text"})
         message = _str_arg(args, "message", 3500)
         _confirm(args, "ENVIAR")
-        recipient_ids = bot.registered_user_ids()
-        if not recipient_ids:
-            raise ValueError("no_registered_users")
+        channel_ids = bot.broadcast_channel_ids()
+        if not channel_ids:
+            raise ValueError("no_active_broadcast_channels")
         pending = application.bot_data.get("admin_broadcast_task")
         if pending is not None and not pending.done():
             raise ValueError("broadcast_already_running")
         async def send_batch() -> None:
             application.bot_data["admin_broadcast_status"] = {
-                "state": "running", "total": len(recipient_ids),
+                "state": "running", "total": len(channel_ids),
                 "started_at": datetime.now(timezone.utc).isoformat(),
             }
             try:
-                total, sent, failed, channel_sent = await bot.broadcast_admin_message(
-                    application.bot, message, include_users=True
-                )
+                total, sent, failed, results = await bot.broadcast_admin_message(application.bot, message)
                 application.bot_data["admin_broadcast_status"] = {
                     "state": "completed", "total": total, "sent": sent,
-                    "failed": failed, "channel_sent": bool(channel_sent),
+                    "failed": failed, "results": results,
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }
-                bot.log.info("Difusión Admin terminada: enviados=%d/%d fallidos=%d canal=%s actor=%d",
-                             sent, total, failed, bool(channel_sent), actor_id)
+                bot.log.info("Difusión de canales terminada: publicados=%d/%d fallidos=%d actor=%d",
+                             sent, total, failed, actor_id)
             except Exception as exc:
                 application.bot_data["admin_broadcast_status"] = {
                     "state": "error", "error": type(exc).__name__,
@@ -790,8 +788,9 @@ async def _execute_action(bot: Any, application: Any, actor_id: int,
                 bot.log.exception("Falló difusión Admin actor=%d", actor_id)
 
         application.bot_data["admin_broadcast_task"] = asyncio.create_task(send_batch())
-        application.bot_data["admin_broadcast_status"] = {"state": "running", "total": len(recipient_ids)}
-        return {"ok": True, "message": f"Difusión iniciada para {len(recipient_ids)} usuarios. Actualiza Avisos para consultar los resultados finales."}
+        application.bot_data["admin_broadcast_status"] = {"state": "running", "total": len(channel_ids)}
+        unit = "canal" if len(channel_ids) == 1 else "canales"
+        return {"ok": True, "message": f"Difusión iniciada en {len(channel_ids)} {unit}. Actualiza Avisos para consultar los resultados."}
     if action == "admin_grant":
         _known_fields(args, {"user_id", "confirm_text"})
         _require_owner(bot, actor_id)
