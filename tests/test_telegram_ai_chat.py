@@ -23,10 +23,12 @@ class FakeReply:
     def __init__(self, text, reply_markup=None):
         self.text = text
         self.reply_markup = reply_markup
+        self.edits = []
 
     async def edit_text(self, text, **kwargs):
         self.text = text
         self.reply_markup = kwargs.get("reply_markup")
+        self.edits.append((text, kwargs))
 
 
 class FakeQuery:
@@ -46,9 +48,11 @@ def test_main_keyboard_has_ai_entry_button():
 def test_ai_reply_in_telegram_has_return_button_and_keeps_short_history(monkeypatch):
     calls = []
 
-    def fake_dispatch(user_id, messages):
-        calls.append((user_id, messages))
-        return {"ok": True, "reply": "Respuesta de prueba"}, 200
+    def fake_dispatch(user_id, messages, *, on_delta=None):
+        calls.append((user_id, messages, on_delta))
+        if on_delta:
+            on_delta("**Respuesta de prueba**")
+        return {"ok": True, "reply": "**Respuesta de prueba**"}, 200
 
     monkeypatch.setattr(bot, "web_store", SimpleNamespace(dispatch_telegram_ai_chat=fake_dispatch))
     monkeypatch.setattr(bot, "is_private_update", lambda _update: True)
@@ -70,9 +74,11 @@ def test_ai_reply_in_telegram_has_return_button_and_keeps_short_history(monkeypa
 
     assert calls[0][0] == user.id
     assert calls[0][1] == [{"role": "user", "content": "Hola, ¿puedes ayudarme?"}]
+    assert calls[0][2] is not None
     assert len(message.replies) == 1
     reply = message.replies[0]
     assert reply.text == "Respuesta de prueba"
+    assert "**" not in reply.text
     assert "ai:back" in _callback_markup(reply.reply_markup)
     assert context.user_data["telegram_ai_messages"] == [
         {"role": "user", "content": "Hola, ¿puedes ayudarme?"},
@@ -83,7 +89,7 @@ def test_ai_reply_in_telegram_has_return_button_and_keeps_short_history(monkeypa
 def test_ai_provider_error_still_shows_button_to_return(monkeypatch):
     monkeypatch.setattr(
         bot, "web_store",
-        SimpleNamespace(dispatch_telegram_ai_chat=lambda *_args: ({"ok": False, "error": "ai_unavailable"}, 503)),
+        SimpleNamespace(dispatch_telegram_ai_chat=lambda *_args, **_kwargs: ({"ok": False, "error": "ai_unavailable"}, 503)),
     )
     monkeypatch.setattr(bot, "is_private_update", lambda _update: True)
 
@@ -104,6 +110,50 @@ def test_ai_provider_error_still_shows_button_to_return(monkeypatch):
     reply = message.replies[0]
     assert "no está disponible" in reply.text.lower()
     assert "ai:back" in _callback_markup(reply.reply_markup)
+
+
+def test_ai_stream_updates_message_before_provider_finishes(monkeypatch):
+    import time
+
+    def fake_dispatch(_user_id, _messages, *, on_delta=None):
+        on_delta("Respuesta parcial")
+        time.sleep(1.5)
+        on_delta(" completa")
+        return {"ok": True, "reply": "Respuesta parcial completa"}, 200
+
+    monkeypatch.setattr(bot, "web_store", SimpleNamespace(dispatch_telegram_ai_chat=fake_dispatch))
+    monkeypatch.setattr(bot, "is_private_update", lambda _update: True)
+
+    async def membership_ok(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(bot, "ensure_membership", membership_ok)
+    message = FakeMessage("Dime algo")
+    update = SimpleNamespace(
+        effective_message=message,
+        effective_user=SimpleNamespace(id=7714),
+        effective_chat=SimpleNamespace(type="private"),
+    )
+    context = SimpleNamespace(user_data={"telegram_ai_mode": True})
+
+    asyncio.run(bot.handle_text(update, context))
+
+    reply = message.replies[0]
+    assert any(text == "Respuesta parcial" for text, _kwargs in reply.edits)
+    assert "ai:back" in _callback_markup(reply.reply_markup)
+
+
+def test_ai_response_removes_markdown_and_keeps_source_link_readable():
+    display = bot._clean_telegram_ai_response(
+        "## Resumen\n\n**Importante**\n* Primer paso\n"
+        "Consulta [la guía](https://example.org/guia) para más información."
+    )
+
+    assert display == (
+        "Resumen\n\nImportante\n• Primer paso\n"
+        "Consulta la guía — https://example.org/guia para más información."
+    )
+    assert "**" not in display
 
 
 def test_ai_open_and_back_callbacks_toggle_mode_and_restore_main_menu(monkeypatch):

@@ -11668,6 +11668,26 @@ def _clear_telegram_ai_state(context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("telegram_ai_messages", None)
 
 
+def _clean_telegram_ai_response(text: str) -> str:
+    """Quita marcadores Markdown comunes para que Telegram muestre texto limpio."""
+    value = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    value = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]*", "", value)
+    value = re.sub(r"(?m)^[ \t]*[*+-][ \t]+", "• ", value)
+    value = re.sub(r"(?m)^[ \t]*>[ \t]?", "", value)
+    value = re.sub(r"(?s)```(?:[A-Za-z0-9_+-]+)?\n(.*?)```", r"\1", value)
+    value = value.replace("```", "")
+    value = re.sub(r"`([^`\n]+)`", r"\1", value)
+    value = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"\1 — \2", value)
+    value = re.sub(r"\*\*(.+?)\*\*", r"\1", value, flags=re.DOTALL)
+    value = re.sub(r"__(.+?)__", r"\1", value, flags=re.DOTALL)
+    value = re.sub(r"(?<!\w)\*([^\n*]+)\*(?!\w)", r"\1", value)
+    value = re.sub(r"(?<!\w)_([^\n_]+)_(?!\w)", r"\1", value)
+    value = re.sub(r"~~(.+?)~~", r"\1", value, flags=re.DOTALL)
+    value = re.sub(r"(?m)^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$", "", value)
+    value = re.sub(r"\n{3,}", "\n\n", value)
+    return value.strip()
+
+
 async def _handle_telegram_ai_text(message, context, user, text: str) -> None:
     keyboard = telegram_ai_return_keyboard()
     prompt = text.strip()[:4000]
@@ -11695,16 +11715,51 @@ async def _handle_telegram_ai_text(message, context, user, text: str) -> None:
     progress = await message.reply_text(
         "⏳ Consultando la IA…", reply_markup=keyboard, parse_mode=None,
     )
+    loop = asyncio.get_running_loop()
+    delta_queue = asyncio.Queue()
+    last_display = "⏳ Consultando la IA…"
+
+    def on_delta(fragment: str) -> None:
+        if not fragment:
+            return
+        try:
+            loop.call_soon_threadsafe(delta_queue.put_nowait, str(fragment))
+        except RuntimeError:
+            pass
+
     try:
-        payload, status = await asyncio.to_thread(
-            web_store.dispatch_telegram_ai_chat, user.id, messages,
-        )
+        request_task = asyncio.create_task(asyncio.to_thread(
+            web_store.dispatch_telegram_ai_chat, user.id, messages, on_delta=on_delta,
+        ))
+        partial_parts = []
+        next_update = loop.time() + 0.8
+        while not request_task.done() or not delta_queue.empty():
+            try:
+                partial_parts.append(await asyncio.wait_for(delta_queue.get(), timeout=0.3))
+            except asyncio.TimeoutError:
+                pass
+            now = loop.time()
+            if partial_parts and now >= next_update:
+                partial = _clean_telegram_ai_response("".join(partial_parts))
+                if len(partial) > 3600:
+                    partial = partial[:3580].rstrip() + "…"
+                if partial and partial != last_display:
+                    try:
+                        await progress.edit_text(
+                            partial, reply_markup=keyboard, parse_mode=None,
+                        )
+                    except Exception as exc:
+                        log.info("No se pudo mostrar una delta IA para usuario %s (%s)", user.id, type(exc).__name__)
+                    else:
+                        last_display = partial
+                next_update = now + 0.9
+        payload, status = await request_task
     except Exception as exc:
         log.warning("No respondió la IA para usuario %s (%s)", user.id, type(exc).__name__)
         payload, status = {"ok": False, "error": "ai_unavailable"}, 503
 
     if status == 200 and isinstance(payload, dict) and payload.get("ok") is True:
-        answer = str(payload.get("reply") or "").strip()
+        answer = _clean_telegram_ai_response(str(payload.get("reply") or "").strip())
         if not answer:
             answer = "No recibí una respuesta. Inténtalo de nuevo."
         saved_history = messages + [{"role": "assistant", "content": answer[:4000]}]
@@ -11720,13 +11775,14 @@ async def _handle_telegram_ai_text(message, context, user, text: str) -> None:
             "ai_unavailable": "La IA no está disponible ahora. Inténtalo más tarde.",
             "ai_service_daily_limit": "Se alcanzó el límite diario del servicio de IA. Inténtalo más tarde.",
         }.get(error, "No pude completar la consulta. Inténtalo de nuevo más tarde.")
-    try:
-        await progress.edit_text(
-            display, reply_markup=keyboard, parse_mode=None,
-        )
-    except Exception as exc:
-        log.info("No se pudo editar el estado de IA para usuario %s (%s)", user.id, type(exc).__name__)
-        await message.reply_text(display, reply_markup=keyboard, parse_mode=None)
+    if display != last_display:
+        try:
+            await progress.edit_text(
+                display, reply_markup=keyboard, parse_mode=None,
+            )
+        except Exception as exc:
+            log.info("No se pudo editar el estado de IA para usuario %s (%s)", user.id, type(exc).__name__)
+            await message.reply_text(display, reply_markup=keyboard, parse_mode=None)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
