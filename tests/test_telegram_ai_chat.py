@@ -162,7 +162,21 @@ def test_ai_response_removes_unclosed_markers_and_preserves_code_operators():
         "**Texto sin cierre\n```python\nvalor = 2 ** 3\n```"
     )
 
-    assert display == "Texto sin cierre\nvalor = 2 ** 3"
+    assert display.startswith("Texto sin cierre\n┌─ Python ")
+    assert "valor = 2 ** 3" in display
+    assert display.endswith("┘")
+
+
+def test_ai_code_blocks_and_inline_code_have_visual_boxes():
+    display = bot._clean_telegram_ai_response(
+        "Usa `foo()` y revisa:\n```python\nprint('ok')\n```"
+    )
+
+    assert "┌─ foo() ─┐" in display
+    assert "┌─ Python " in display
+    assert "print('ok')" in display
+    assert display.count("┐") == 2
+    assert display.count("┘") == 1
 
 
 def test_ai_open_and_back_callbacks_toggle_mode_and_restore_main_menu(monkeypatch):

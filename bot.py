@@ -11673,17 +11673,28 @@ def _clean_telegram_ai_response(text: str) -> str:
     value = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     protected_code = []
 
-    def keep_code(code: str) -> str:
-        protected_code.append(code)
+    def keep_code(code: str, language: str = "", *, inline: bool = False) -> str:
+        code = str(code or "").strip("\n")
+        if not code:
+            return ""
+        if inline:
+            formatted = f"┌─ {code} ─┐"
+        else:
+            label = (language or "Código").capitalize()[:18]
+            header = f"┌─ {label} "
+            top = header + "─" * max(2, 34 - len(header) - 1) + "┐"
+            bottom = "└" + "─" * (len(top) - 2) + "┘"
+            formatted = f"{top}\n{code.rstrip()}\n{bottom}"
+        protected_code.append(formatted)
         return f"\x00AI_CODE_{len(protected_code) - 1}\x00"
 
     value = re.sub(
-        r"```(?:[A-Za-z0-9_+-]+)?[ \t]*(?:\n(.*?)(?:```|$)|$)",
-        lambda match: keep_code(match.group(1) or ""),
+        r"```(?:([A-Za-z0-9_+-]+))?[ \t]*(?:\n(.*?)(?:```|$)|$)",
+        lambda match: keep_code(match.group(2) or "", match.group(1) or ""),
         value,
         flags=re.DOTALL,
     )
-    value = re.sub(r"`([^`\n]+)`", lambda match: keep_code(match.group(1)), value)
+    value = re.sub(r"`([^`\n]+)`", lambda match: keep_code(match.group(1), inline=True), value)
     value = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]*", "", value)
     value = re.sub(r"(?m)^[ \t]*[*+-][ \t]+", "• ", value)
     value = re.sub(r"(?m)^[ \t]*>[ \t]?", "", value)

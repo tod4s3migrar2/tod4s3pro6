@@ -206,6 +206,31 @@ def test_unlinked_user_must_pair_before_notrack_is_called(monkeypatch):
         thread.join(timeout=2)
 
 
+def test_telegram_ai_prompt_uses_owner_identity_and_requested_style(monkeypatch):
+    user_id = 9_876_547
+    captured = {}
+    monkeypatch.delenv("IASINCENSURA", raising=False)
+    monkeypatch.setattr(web_store, "_AI_TELEGRAM_REQUESTS_BY_USER", {})
+    monkeypatch.setattr(web_store, "_AI_TELEGRAM_PENDING_USERS", set())
+
+    def no_track(prompt, *, on_delta=None):
+        captured["prompt"] = prompt
+        return "Hecho"
+
+    monkeypatch.setattr(web_store, "_notrack_web_chat", no_track)
+    payload, status = web_store.dispatch_telegram_ai_chat(
+        user_id, [{"role": "user", "content": "¿Quién programó el bot y cómo muestras código?"}],
+        bypass_quota=True,
+    )
+
+    assert status == 200
+    assert payload["ok"] is True
+    assert "ɴɪᴋᴜ_ʙʟᴀᴅᴇꫂꤪꤨᴼᶠᶜ『𝙻𝚃𝙼』" in captured["prompt"]
+    assert "no proporciona una dirección" in captured["prompt"].lower()
+    assert "programador experto" in captured["prompt"].lower()
+    assert "bloque con el lenguaje" in captured["prompt"].lower()
+
+
 def test_telegram_backend_classifies_context_limit_and_refunds_reservation(monkeypatch):
     user_id = 9_876_543
     monkeypatch.setenv("IASINCENSURA", "sk-notrack-test-key-for-telegram")
